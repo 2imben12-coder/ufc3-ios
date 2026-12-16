@@ -1,1 +1,210 @@
+name: Build UFC Undisputed 3 (iOS ARM64 - ReXGlue)
 
+on:
+  workflow_dispatch:
+    inputs:
+      xex_url:
+        description: 'Direct URL to your legally dumped default.xex (USA) (~15-30 MB)'
+        required: true
+        type: string
+      ufc3_repo:
+        description: 'UFC3ReX repository (fork with iOS/POSIX patches)'
+        required: false
+        default: '360recomper/UFC3ReX'
+        type: string
+      ufc3_ref:
+        description: 'UFC3ReX branch or commit'
+        required: false
+        default: 'main'
+        type: string
+      rexglue_sdk_repo:
+        description: 'ReXGlue SDK repository (use an iOS-enabled fork)'
+        required: false
+        default: 'rexglue/rexglue-sdk'
+        type: string
+      rexglue_sdk_ref:
+        description: 'ReXGlue SDK branch or commit'
+        required: false
+        default: 'nightly-20261002-bd833a2a'
+        type: string
+      ios_deployment_target:
+        description: 'Minimum iOS version (17.0 for MoltenVK)'
+        required: false
+        default: '17.0'
+        type: string
+      mcpu_target:
+        description: 'Apple Silicon CPU target (apple-a14 / apple-a15 / apple-a17)'
+        required: false
+        default: 'apple-a15'
+        type: string
+      parallel_jobs:
+        description: 'Ninja compile jobs (3-4 recommended to avoid OOM on runner)'
+        required: false
+        default: '3'
+        type: string
+
+env:
+  IOS_DEPLOYMENT_TARGET: ${{ github.event.inputs.ios_deployment_target }}
+  MCPU_TARGET: ${{ github.event.inputs.mcpu_target }}
+  JOBS: ${{ github.event.inputs.parallel_jobs }}
+
+jobs:
+  build-ios-ipa:
+    runs-on: macos-15
+    timeout-minutes: 180
+
+    steps:
+      - name: Checkout workflow & iOS overlay
+        uses: actions/checkout@v4
+
+      - name: Show runner specs & free disk space
+        run: |
+          uname -a
+          sysctl -n machdep.cpu.brand_string
+          xcodebuild -version
+          df -h
+
+      - name: Install build dependencies (CMake, Ninja, MoltenVK)
+        run: |
+          brew update
+          brew install cmake ninja molten-vk python@3.12
+
+      - name: Clone UFC3ReX & ReXGlue SDK
+        run: |
+          mkdir -p work
+          git clone --depth 1 --branch "${{ github.event.inputs.ufc3_ref }}" \
+            "https://github.com/${{ github.event.inputs.ufc3_repo }}.git" work/UFC3ReX
+
+          git clone "https://github.com/${{ github.event.inputs.rexglue_sdk_repo }}.git" work/rexglue-sdk
+          cd work/rexglue-sdk
+          git checkout "${{ github.event.inputs.rexglue_sdk_ref }}"
+          git submodule update --init --recursive
+
+      - name: Apply UFC3ReX SDK patch (if clean)
+        working-directory: work/rexglue-sdk
+        run: |
+          PATCH_FILE="../UFC3ReX/sdk-patch/rexglue-sdk-nightly-20261002-ufc3-fixes.patch"
+          if [ -f "$PATCH_FILE" ]; then
+            if git apply --check "$PATCH_FILE" 2>/dev/null; then
+              git apply "$PATCH_FILE"
+              echo "Applied UFC3ReX SDK patch cleanly."
+            else
+              echo "::warning::SDK patch did not apply cleanly (may already be applied or fork diverged). Continuing..."
+            fi
+          fi
+
+      - name: 1/4 Build Host macOS rexglue codegen tool
+        working-directory: work/rexglue-sdk
+        run: |
+          cmake -S . -B out/build/host-macos -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CXX_STANDARD=23 \
+            -DREXGLUE_ENABLE_TRACY=OFF \
+            -DCMAKE_INSTALL_PREFIX="$PWD/out/install/host-macos"
+          ninja -C out/build/host-macos -j"$JOBS"
+          cmake --install out/build/host-macos
+          rm -rf "$HOME/.cmake/packages/rexglue" || true
+
+      - name: 2/4 Cross-compile ReXGlue SDK runtime for iOS ARM64
+        working-directory: work/rexglue-sdk
+        run: |
+          cmake -S . -B out/build/ios-arm64 -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_SYSTEM_NAME=iOS \
+            -DCMAKE_OSX_SYSROOT=iphoneos \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET="$IOS_DEPLOYMENT_TARGET" \
+            -DCMAKE_C_COMPILER=clang \
+            -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_C_FLAGS="-mcpu=$MCPU_TARGET" \
+            -DCMAKE_CXX_FLAGS="-mcpu=$MCPU_TARGET" \
+            -DCMAKE_CXX_STANDARD=23 \
+            -DREXGLUE_USE_VULKAN=ON \
+            -DREXGLUE_ENABLE_TRACY=OFF \
+            -DCMAKE_INSTALL_PREFIX="$PWD/out/install/ios-arm64"
+          ninja -C out/build/ios-arm64 -j"$JOBS"
+          cmake --install out/build/ios-arm64
+          rm -rf "$HOME/.cmake/packages/rexglue" || true
+
+      - name: Download default.xex (base executable only)
+        run: |
+          mkdir -p work/UFC3ReX/assets
+          curl -fSL "${{ github.event.inputs.xex_url }}" -o work/UFC3ReX/assets/default.xex
+          ls -lh work/UFC3ReX/assets/default.xex
+          shasum -a 256 work/UFC3ReX/assets/default.xex
+
+      - name: 3/4 Run ReXGlue codegen & cross-compile UFC3 for iOS ARM64 (nonative / Vulkan path)
+        working-directory: work/UFC3ReX
+        run: |
+          HOST_REXGLUE="$(pwd)/../rexglue-sdk/out/install/host-macos/bin/rexglue"
+          IOS_SDK_PREFIX="$(pwd)/../rexglue-sdk/out/install/ios-arm64"
+
+          if [ -x "$HOST_REXGLUE" ] && [ -f "ufc3_manifest.toml" ]; then
+            "$HOST_REXGLUE" codegen ufc3_manifest.toml
+          else
+            echo "::warning::Host rexglue binary or ufc3_manifest.toml not found at expected path; letting CMake handle codegen."
+          fi
+
+          cmake -S . -B out/build/ios-arm64 -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_SYSTEM_NAME=iOS \
+            -DCMAKE_OSX_SYSROOT=iphoneos \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET="$IOS_DEPLOYMENT_TARGET" \
+            -DCMAKE_C_COMPILER=clang \
+            -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_C_FLAGS="-mcpu=$MCPU_TARGET" \
+            -DCMAKE_CXX_FLAGS="-mcpu=$MCPU_TARGET" \
+            -DCMAKE_PREFIX_PATH="$IOS_SDK_PREFIX" \
+            -DCMAKE_FIND_ROOT_PATH="$IOS_SDK_PREFIX" \
+            -DUFC3_NATIVE_RENDERER=OFF
+          ninja -C out/build/ios-arm64 -j"$JOBS"
+
+      - name: 4/4 Package unsigned UFC3.ipa (with MoltenVK & Miao branding)
+        run: |
+          APP_DIR="dist/Payload/UFC3.app"
+          mkdir -p "$APP_DIR"
+
+          # Copy compiled game binary
+          GAME_BIN=$(find work/UFC3ReX/out/build/ios-arm64 -type f -perm +111 \( -name "ufc3" -o -name "UFC3*" \) | head -n 1)
+          if [ -z "$GAME_BIN" ]; then
+            echo "::error::Compiled iOS binary not found!"
+            exit 1
+          fi
+          cp "$GAME_BIN" "$APP_DIR/ufc3"
+          chmod +x "$APP_DIR/ufc3"
+
+          # Copy ReXGlue iOS dynamic libraries (if built as dylibs)
+          find work/rexglue-sdk/out/install/ios-arm64 -name "*.dylib" -exec cp {} "$APP_DIR/" \;
+
+          # Copy MoltenVK iOS dynamic library (if present from Homebrew or ios_overlay)
+          if [ -f "ios_overlay/libMoltenVK.dylib" ]; then
+            cp "ios_overlay/libMoltenVK.dylib" "$APP_DIR/libMoltenVK.dylib"
+          else
+            MVK_IOS=$(find "$(brew --prefix molten-vk)" -path "*ios-arm64*" -name "libMoltenVK.dylib" | head -n 1 || true)
+            if [ -n "$MVK_IOS" ]; then
+              cp "$MVK_IOS" "$APP_DIR/libMoltenVK.dylib"
+            else
+              echo "::warning::iOS libMoltenVK.dylib not found automatically. Add ios_overlay/libMoltenVK.dylib to your repo."
+            fi
+          fi
+
+          # Copy Info.plist & default args.txt
+          cp ios_overlay/Info.plist "$APP_DIR/Info.plist"
+          cp ios_overlay/args.txt "$APP_DIR/args.txt"
+
+          # Fix rpath so executable finds bundled dylibs next to itself
+          install_name_tool -add_rpath "@executable_path" "$APP_DIR/ufc3" 2>/dev/null || true
+
+          # Zip into unsigned IPA
+          cd dist
+          zip -r -y "../UFC3_iOS_Unsigned.ipa" Payload
+          cd ..
+          ls -lh UFC3_iOS_Unsigned.ipa
+
+      - name: Upload unsigned IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: UFC3_iOS_Unsigned_IPA
+          path: UFC3_iOS_Unsigned.ipa
+          retention-days: 14
