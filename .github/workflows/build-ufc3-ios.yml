@@ -63,6 +63,8 @@ env:
   IOS_DEPLOYMENT_TARGET: ${{ github.event.inputs.ios_deployment_target }}
   MCPU_TARGET: ${{ github.event.inputs.mcpu_target }}
   JOBS: ${{ github.event.inputs.parallel_jobs }}
+  HOMEBREW_NO_AUTO_UPDATE: '1'
+  HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: '1'
 
 jobs:
   build-ios-ipa:
@@ -80,29 +82,23 @@ jobs:
             exit 1
           fi
 
-      - name: Free disk space when using iso_url
-        if: ${{ github.event.inputs.iso_url != '' }}
-        run: |
-          echo "=== Disk before cleanup ==="
-          df -h
-          sudo rm -rf /Users/runner/Library/Android/sdk || true
-          sudo rm -rf /usr/local/lib/android || true
-          sudo rm -rf /Library/Developer/CoreSimulator/Volumes/* || true
-          xcrun simctl delete all || true
-          echo "=== Disk after cleanup ==="
-          df -h
-
       - name: Show runner specs
         run: |
           uname -a
           sysctl -n machdep.cpu.brand_string
           xcodebuild -version
+          cmake --version
+          ninja --version
+          python3 --version
+          7z | head -n 3
           df -h
 
-      - name: Install build dependencies (CMake, Ninja, MoltenVK, p7zip)
+      - name: Install missing build dependencies (fast, no source rebuild)
         run: |
-          brew update
-          brew install cmake ninja molten-vk python@3.12 p7zip
+          command -v cmake >/dev/null || brew install cmake
+          command -v ninja >/dev/null || brew install ninja
+          command -v 7z >/dev/null || brew install p7zip
+          brew list molten-vk >/dev/null 2>&1 || brew install molten-vk
 
       - name: Clone UFC3ReX & ReXGlue SDK
         run: |
