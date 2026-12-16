@@ -54,21 +54,14 @@ def patch_rexglue_sdk(sdk_dir: pathlib.Path) -> None:
                     print(f"[PATCHED] MSVC byteswap: {f.relative_to(sdk_dir)}")
 
     # 2. Fix missing cvar definition FLAGS_draw_resolution_scaled_texture_offsets_storage_() in librexgpu-xenos
+    #    (upstream only defines it in dxbc_translator_fetch.cpp, which is skipped when D3D12 is OFF)
     flags_cpp = sdk_dir / "src/graphics/flags.cpp"
     if flags_cpp.exists():
         ftxt = flags_cpp.read_text(encoding="utf-8", errors="ignore")
         if "draw_resolution_scaled_texture_offsets" not in ftxt:
-            found_elsewhere = False
-            for gf in (sdk_dir / "src/graphics").rglob("*.cpp"):
-                if "d3d12" in gf.parts or gf == flags_cpp:
-                    continue
-                if "REXCVAR_DEFINE_BOOL(draw_resolution_scaled_texture_offsets" in gf.read_text(encoding="utf-8", errors="ignore"):
-                    found_elsewhere = True
-                    break
-            if not found_elsewhere:
-                ftxt += '\nREXCVAR_DEFINE_BOOL(draw_resolution_scaled_texture_offsets, false, "GPU", "Apply resolution scaled texture offsets");\n'
-                flags_cpp.write_text(ftxt, encoding="utf-8")
-                print("[PATCHED] Added missing cvar draw_resolution_scaled_texture_offsets in src/graphics/flags.cpp")
+            ftxt += '\n#if !defined(REX_HAS_D3D12)\nREXCVAR_DEFINE_BOOL(draw_resolution_scaled_texture_offsets, true, "GPU/Shader", "Apply resolution scaled texture offsets");\n#endif\n'
+            flags_cpp.write_text(ftxt, encoding="utf-8")
+            print("[PATCHED] Added missing cvar draw_resolution_scaled_texture_offsets in src/graphics/flags.cpp")
 
     # 3. CMakeLists.txt: define REX_PLATFORM_IOS=1 and skip codegen/rexglue CLI on iOS
     def patch_root_cm(txt: str) -> str:
