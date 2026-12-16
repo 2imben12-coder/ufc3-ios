@@ -109,7 +109,7 @@ jobs:
           fi
           git submodule update --init --recursive
 
-      - name: Apply UFC3ReX SDK patch & fix MSVC intrinsics for Apple Clang
+      - name: Apply UFC3ReX SDK patch & fix Apple Clang / Linker issues
         working-directory: work/rexglue-sdk
         run: |
           PATCH_FILE="../UFC3ReX/sdk-patch/rexglue-sdk-nightly-20261002-ufc3-fixes.patch"
@@ -122,9 +122,10 @@ jobs:
             fi
           fi
 
-          # Replace MSVC-only _byteswap_* intrinsics added by Windows patches with Clang builtins
           python3 - << 'PYEOF'
           import pathlib
+
+          # 1. Replace MSVC-only _byteswap_* intrinsics with Clang builtins
           repls = [
               ("_byteswap_ulong(", "__builtin_bswap32("),
               ("_byteswap_ushort(", "__builtin_bswap16("),
@@ -143,9 +144,28 @@ jobs:
                       if new_txt != txt:
                           f.write_text(new_txt, encoding="utf-8")
                           print("Patched MSVC byteswap in:", f)
+
+          # 2. Fix missing cvar definition FLAGS_draw_resolution_scaled_texture_offsets_storage_() in librexgpu-xenos
+          flags_cpp = pathlib.Path("src/graphics/flags.cpp")
+          if flags_cpp.exists():
+              ftxt = flags_cpp.read_text(encoding="utf-8", errors="ignore")
+              if "draw_resolution_scaled_texture_offsets" not in ftxt:
+                  # Also check if it's defined in another non-d3d12 graphics file
+                  found_elsewhere = False
+                  for gf in pathlib.Path("src/graphics").rglob("*.cpp"):
+                      if "d3d12" in gf.parts or gf == flags_cpp:
+                          continue
+                      if "REXCVAR_DEFINE_BOOL(draw_resolution_scaled_texture_offsets" in gf.read_text(encoding="utf-8", errors="ignore"):
+                          found_elsewhere = True
+                          print("Found cvar definition in:", gf)
+                          break
+                  if not found_elsewhere:
+                      ftxt += '\nREXCVAR_DEFINE_BOOL(draw_resolution_scaled_texture_offsets, false, "GPU", "Apply resolution scaled texture offsets");\n'
+                      flags_cpp.write_text(ftxt, encoding="utf-8")
+                      print("Added missing draw_resolution_scaled_texture_offsets cvar to src/graphics/flags.cpp")
           PYEOF
 
-      - name: 1/4 Build Host macOS rexglue codegen tool
+      - name: 1/4 Build Host macOS rexglue codegen tool only (fast)
         working-directory: work/rexglue-sdk
         run: |
           cmake -S . -B out/build/host-macos -G Ninja \
@@ -153,8 +173,12 @@ jobs:
             -DCMAKE_CXX_STANDARD=23 \
             -DREXGLUE_ENABLE_TRACY=OFF \
             -DCMAKE_INSTALL_PREFIX="$PWD/out/install/host-macos"
-          ninja -C out/build/host-macos -j"$JOBS"
-          cmake --install out/build/host-macos
+          ninja -C out/build/host-macos rexglue -j"$JOBS"
+          mkdir -p out/install/host-macos/bin
+          REXGLUE_BIN=$(find out -maxdepth 3 -name "rexglue" -type f -perm +111 | head -n 1)
+          echo "Built host rexglue tool: $REXGLUE_BIN"
+          cp "$REXGLUE_BIN" out/install/host-macos/bin/rexglue
+          chmod +x out/install/host-macos/bin/rexglue
           rm -rf "$HOME/.cmake/packages/rexglue" || true
 
       - name: 2/4 Cross-compile ReXGlue SDK runtime for iOS ARM64
