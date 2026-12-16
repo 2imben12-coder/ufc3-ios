@@ -4,8 +4,14 @@ on:
   workflow_dispatch:
     inputs:
       xex_url:
-        description: 'Direct URL to your legally dumped default.xex (USA) (~15-30 MB)'
-        required: true
+        description: 'Direct URL to default.xex (leave blank if using iso_url)'
+        required: false
+        default: ''
+        type: string
+      iso_url:
+        description: 'Direct URL to Xbox 360 USA .iso / .zip / .7z (auto-extracts default.xex then deletes ISO)'
+        required: false
+        default: ''
         type: string
       ufc3_repo:
         description: 'UFC3ReX repository (fork with iOS/POSIX patches)'
@@ -57,17 +63,36 @@ jobs:
       - name: Checkout workflow & iOS overlay
         uses: actions/checkout@v4
 
-      - name: Show runner specs & free disk space
+      - name: Validate inputs
+        run: |
+          if [ -z "${{ github.event.inputs.xex_url }}" ] && [ -z "${{ github.event.inputs.iso_url }}" ]; then
+            echo "::error::Please provide either xex_url or iso_url!"
+            exit 1
+          fi
+
+      - name: Free disk space when using iso_url
+        if: ${{ github.event.inputs.iso_url != '' }}
+        run: |
+          echo "=== Disk before cleanup ==="
+          df -h
+          sudo rm -rf /Users/runner/Library/Android/sdk || true
+          sudo rm -rf /usr/local/lib/android || true
+          sudo rm -rf /Library/Developer/CoreSimulator/Volumes/* || true
+          xcrun simctl delete all || true
+          echo "=== Disk after cleanup ==="
+          df -h
+
+      - name: Show runner specs
         run: |
           uname -a
           sysctl -n machdep.cpu.brand_string
           xcodebuild -version
           df -h
 
-      - name: Install build dependencies (CMake, Ninja, MoltenVK)
+      - name: Install build dependencies (CMake, Ninja, MoltenVK, p7zip)
         run: |
           brew update
-          brew install cmake ninja molten-vk python@3.12
+          brew install cmake ninja molten-vk python@3.12 p7zip
 
       - name: Clone UFC3ReX & ReXGlue SDK
         run: |
@@ -79,6 +104,58 @@ jobs:
           cd work/rexglue-sdk
           git checkout "${{ github.event.inputs.rexglue_sdk_ref }}"
           git submodule update --init --recursive
+
+      - name: Prepare default.xex (from xex_url or auto-extract from iso_url)
+        run: |
+          mkdir -p work/UFC3ReX/assets
+
+          if [ -n "${{ github.event.inputs.xex_url }}" ]; then
+            echo "Downloading default.xex directly..."
+            curl -fSL "${{ github.event.inputs.xex_url }}" -o work/UFC3ReX/assets/default.xex
+          else
+            echo "Downloading ISO/archive from iso_url..."
+            mkdir -p tmp_iso/extracted
+            curl -fSL "${{ github.event.inputs.iso_url }}" -o tmp_iso/download.bin
+
+            FILE_TYPE=$(file -b tmp_iso/download.bin)
+            echo "Detected file type: $FILE_TYPE"
+
+            if echo "$FILE_TYPE" | grep -qiE "Zip archive|7-zip archive|RAR archive"; then
+              echo "Extracting archive to find .iso or default.xex..."
+              7z x tmp_iso/download.bin -otmp_iso/unpacked -y
+              rm -f tmp_iso/download.bin
+
+              FOUND_XEX=$(find tmp_iso/unpacked -iname "default.xex" -type f | head -n 1 || true)
+              if [ -n "$FOUND_XEX" ]; then
+                cp "$FOUND_XEX" work/UFC3ReX/assets/default.xex
+              else
+                ISO_PATH=$(find tmp_iso/unpacked -iname "*.iso" -type f | head -n 1 || true)
+                if [ -z "$ISO_PATH" ]; then
+                  echo "::error::No .iso or default.xex found inside the downloaded archive!"
+                  exit 1
+                fi
+                python3 work/UFC3ReX/tools/xiso_extract.py "$ISO_PATH" tmp_iso/extracted
+                FOUND_XEX=$(find tmp_iso/extracted -iname "default.xex" -type f | head -n 1 || true)
+                cp "$FOUND_XEX" work/UFC3ReX/assets/default.xex
+              fi
+            else
+              mv tmp_iso/download.bin tmp_iso/game.iso
+              python3 work/UFC3ReX/tools/xiso_extract.py tmp_iso/game.iso tmp_iso/extracted
+              FOUND_XEX=$(find tmp_iso/extracted -iname "default.xex" -type f | head -n 1 || true)
+              if [ -z "$FOUND_XEX" ]; then
+                echo "::error::Failed to find default.xex after extracting ISO!"
+                exit 1
+              fi
+              cp "$FOUND_XEX" work/UFC3ReX/assets/default.xex
+            fi
+
+            echo "Cleaning up temporary ISO and extracted data to reclaim disk space..."
+            rm -rf tmp_iso
+            df -h
+          fi
+
+          ls -lh work/UFC3ReX/assets/default.xex
+          shasum -a 256 work/UFC3ReX/assets/default.xex
 
       - name: Apply UFC3ReX SDK patch (if clean)
         working-directory: work/rexglue-sdk
@@ -125,13 +202,6 @@ jobs:
           ninja -C out/build/ios-arm64 -j"$JOBS"
           cmake --install out/build/ios-arm64
           rm -rf "$HOME/.cmake/packages/rexglue" || true
-
-      - name: Download default.xex (base executable only)
-        run: |
-          mkdir -p work/UFC3ReX/assets
-          curl -fSL "${{ github.event.inputs.xex_url }}" -o work/UFC3ReX/assets/default.xex
-          ls -lh work/UFC3ReX/assets/default.xex
-          shasum -a 256 work/UFC3ReX/assets/default.xex
 
       - name: 3/4 Run ReXGlue codegen & cross-compile UFC3 for iOS ARM64 (nonative / Vulkan path)
         working-directory: work/UFC3ReX
