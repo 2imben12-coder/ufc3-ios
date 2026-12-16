@@ -4,12 +4,12 @@ on:
   workflow_dispatch:
     inputs:
       xex_url:
-        description: 'Direct URL to default.xex (leave blank if using iso_url)'
+        description: 'URL to default.xex (Direct / Google Drive / Gofile; leave both blank to test SDK build only)'
         required: false
         default: ''
         type: string
       iso_url:
-        description: 'Direct URL to Xbox 360 USA .iso / .zip / .7z (auto-extracts default.xex then deletes ISO)'
+        description: 'URL to Xbox 360 USA .iso / .zip / .7z (Direct / Google Drive / Gofile)'
         required: false
         default: ''
         type: string
@@ -75,13 +75,6 @@ jobs:
       - name: Checkout workflow & iOS overlay
         uses: actions/checkout@v4
 
-      - name: Validate inputs
-        run: |
-          if [ -z "${{ github.event.inputs.xex_url }}" ] && [ -z "${{ github.event.inputs.iso_url }}" ]; then
-            echo "::error::Please provide either xex_url or iso_url!"
-            exit 1
-          fi
-
       - name: Show runner specs
         run: |
           uname -a
@@ -115,58 +108,6 @@ jobs:
             git checkout "$SHORT_HASH"
           fi
           git submodule update --init --recursive
-
-      - name: Prepare default.xex (from xex_url or auto-extract from iso_url)
-        run: |
-          mkdir -p work/UFC3ReX/assets
-
-          if [ -n "${{ github.event.inputs.xex_url }}" ]; then
-            echo "Downloading default.xex directly..."
-            curl -fSL -A "Mozilla/5.0" "${{ github.event.inputs.xex_url }}" -o work/UFC3ReX/assets/default.xex
-          else
-            echo "Downloading ISO/archive from iso_url..."
-            mkdir -p tmp_iso/extracted
-            curl -fSL -A "Mozilla/5.0" "${{ github.event.inputs.iso_url }}" -o tmp_iso/download.bin
-
-            FILE_TYPE=$(file -b tmp_iso/download.bin)
-            echo "Detected file type: $FILE_TYPE"
-
-            if echo "$FILE_TYPE" | grep -qiE "Zip archive|7-zip archive|RAR archive"; then
-              echo "Extracting archive to find .iso or default.xex..."
-              7z x tmp_iso/download.bin -otmp_iso/unpacked -y
-              rm -f tmp_iso/download.bin
-
-              FOUND_XEX=$(find tmp_iso/unpacked -iname "default.xex" -type f | head -n 1 || true)
-              if [ -n "$FOUND_XEX" ]; then
-                cp "$FOUND_XEX" work/UFC3ReX/assets/default.xex
-              else
-                ISO_PATH=$(find tmp_iso/unpacked -iname "*.iso" -type f | head -n 1 || true)
-                if [ -z "$ISO_PATH" ]; then
-                  echo "::error::No .iso or default.xex found inside the downloaded archive!"
-                  exit 1
-                fi
-                python3 work/UFC3ReX/tools/xiso_extract.py "$ISO_PATH" tmp_iso/extracted
-                FOUND_XEX=$(find tmp_iso/extracted -iname "default.xex" -type f | head -n 1 || true)
-                cp "$FOUND_XEX" work/UFC3ReX/assets/default.xex
-              fi
-            else
-              mv tmp_iso/download.bin tmp_iso/game.iso
-              python3 work/UFC3ReX/tools/xiso_extract.py tmp_iso/game.iso tmp_iso/extracted
-              FOUND_XEX=$(find tmp_iso/extracted -iname "default.xex" -type f | head -n 1 || true)
-              if [ -z "$FOUND_XEX" ]; then
-                echo "::error::Failed to find default.xex after extracting ISO!"
-                exit 1
-              fi
-              cp "$FOUND_XEX" work/UFC3ReX/assets/default.xex
-            fi
-
-            echo "Cleaning up temporary ISO and extracted data to reclaim disk space..."
-            rm -rf tmp_iso
-            df -h
-          fi
-
-          ls -lh work/UFC3ReX/assets/default.xex
-          shasum -a 256 work/UFC3ReX/assets/default.xex
 
       - name: Apply UFC3ReX SDK patch (if clean)
         working-directory: work/rexglue-sdk
@@ -214,7 +155,75 @@ jobs:
           cmake --install out/build/ios-arm64
           rm -rf "$HOME/.cmake/packages/rexglue" || true
 
+      - name: Prepare default.xex (supports Direct / Google Drive / Gofile)
+        if: ${{ github.event.inputs.xex_url != '' || github.event.inputs.iso_url != '' }}
+        run: |
+          mkdir -p work/UFC3ReX/assets
+
+          download_any() {
+            local URL="$1"
+            local OUT="$2"
+            if echo "$URL" | grep -qi "drive\.google\.com"; then
+              python3 -m pip install --quiet --user gdown
+              python3 -m gdown --fuzzy "$URL" -O "$OUT"
+            elif echo "$URL" | grep -qi "gofile\.io"; then
+              mkdir -p tmp_gf
+              git clone --depth 1 https://github.com/ltsdw/gofile-downloader.git tmp_gf/dl || true
+              python3 -m pip install --quiet --user requests
+              GF_DIR="$(pwd)/tmp_gf/out"
+              mkdir -p "$GF_DIR"
+              GF_DOWNLOAD_DIR="$GF_DIR" python3 tmp_gf/dl/gofile-downloader.py "$URL"
+              DL_FILE=$(find "$GF_DIR" -type f | head -n 1)
+              mv "$DL_FILE" "$OUT"
+              rm -rf tmp_gf
+            else
+              curl -fSL -A "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36" "$URL" -o "$OUT"
+            fi
+          }
+
+          if [ -n "${{ github.event.inputs.xex_url }}" ]; then
+            echo "Downloading default.xex..."
+            download_any "${{ github.event.inputs.xex_url }}" "work/UFC3ReX/assets/default.xex"
+          else
+            echo "Downloading ISO/archive from iso_url..."
+            mkdir -p tmp_iso/extracted
+            download_any "${{ github.event.inputs.iso_url }}" "tmp_iso/download.bin"
+
+            FILE_TYPE=$(file -b tmp_iso/download.bin)
+            echo "Detected file type: $FILE_TYPE"
+
+            if echo "$FILE_TYPE" | grep -qiE "Zip archive|7-zip archive|RAR archive"; then
+              7z x tmp_iso/download.bin -otmp_iso/unpacked -y
+              rm -f tmp_iso/download.bin
+
+              FOUND_XEX=$(find tmp_iso/unpacked -iname "default.xex" -type f | head -n 1 || true)
+              if [ -n "$FOUND_XEX" ]; then
+                cp "$FOUND_XEX" work/UFC3ReX/assets/default.xex
+              else
+                ISO_PATH=$(find tmp_iso/unpacked -iname "*.iso" -type f | head -n 1 || true)
+                if [ -z "$ISO_PATH" ]; then
+                  echo "::error::No .iso or default.xex found inside archive!"
+                  exit 1
+                fi
+                python3 work/UFC3ReX/tools/xiso_extract.py "$ISO_PATH" tmp_iso/extracted
+                FOUND_XEX=$(find tmp_iso/extracted -iname "default.xex" -type f | head -n 1 || true)
+                cp "$FOUND_XEX" work/UFC3ReX/assets/default.xex
+              fi
+            else
+              mv tmp_iso/download.bin tmp_iso/game.iso
+              python3 work/UFC3ReX/tools/xiso_extract.py tmp_iso/game.iso tmp_iso/extracted
+              FOUND_XEX=$(find tmp_iso/extracted -iname "default.xex" -type f | head -n 1 || true)
+              cp "$FOUND_XEX" work/UFC3ReX/assets/default.xex
+            fi
+
+            rm -rf tmp_iso
+          fi
+
+          ls -lh work/UFC3ReX/assets/default.xex
+          shasum -a 256 work/UFC3ReX/assets/default.xex
+
       - name: 3/4 Run ReXGlue codegen & cross-compile UFC3 for iOS ARM64 (nonative / Vulkan path)
+        if: ${{ github.event.inputs.xex_url != '' || github.event.inputs.iso_url != '' }}
         working-directory: work/UFC3ReX
         run: |
           HOST_REXGLUE="$(pwd)/../rexglue-sdk/out/install/host-macos/bin/rexglue"
@@ -242,11 +251,11 @@ jobs:
           ninja -C out/build/ios-arm64 -j"$JOBS"
 
       - name: 4/4 Package unsigned UFC3.ipa (with MoltenVK & Miao branding)
+        if: ${{ github.event.inputs.xex_url != '' || github.event.inputs.iso_url != '' }}
         run: |
           APP_DIR="dist/Payload/UFC3.app"
           mkdir -p "$APP_DIR"
 
-          # Copy compiled game binary
           GAME_BIN=$(find work/UFC3ReX/out/build/ios-arm64 -type f -perm +111 \( -name "ufc3" -o -name "UFC3*" \) | head -n 1)
           if [ -z "$GAME_BIN" ]; then
             echo "::error::Compiled iOS binary not found!"
@@ -255,10 +264,8 @@ jobs:
           cp "$GAME_BIN" "$APP_DIR/ufc3"
           chmod +x "$APP_DIR/ufc3"
 
-          # Copy ReXGlue iOS dynamic libraries (if built as dylibs)
           find work/rexglue-sdk/out/install/ios-arm64 -name "*.dylib" -exec cp {} "$APP_DIR/" \;
 
-          # Copy MoltenVK iOS dynamic library (if present from Homebrew or ios_overlay)
           if [ -f "ios_overlay/libMoltenVK.dylib" ]; then
             cp "ios_overlay/libMoltenVK.dylib" "$APP_DIR/libMoltenVK.dylib"
           else
@@ -270,20 +277,18 @@ jobs:
             fi
           fi
 
-          # Copy Info.plist & default args.txt
           cp ios_overlay/Info.plist "$APP_DIR/Info.plist"
           cp ios_overlay/args.txt "$APP_DIR/args.txt"
 
-          # Fix rpath so executable finds bundled dylibs next to itself
           install_name_tool -add_rpath "@executable_path" "$APP_DIR/ufc3" 2>/dev/null || true
 
-          # Zip into unsigned IPA
           cd dist
           zip -r -y "../UFC3_iOS_Unsigned.ipa" Payload
           cd ..
           ls -lh UFC3_iOS_Unsigned.ipa
 
       - name: Upload unsigned IPA artifact
+        if: ${{ github.event.inputs.xex_url != '' || github.event.inputs.iso_url != '' }}
         uses: actions/upload-artifact@v4
         with:
           name: UFC3_iOS_Unsigned_IPA
