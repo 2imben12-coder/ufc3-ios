@@ -109,7 +109,7 @@ jobs:
           fi
           git submodule update --init --recursive
 
-      - name: Apply UFC3ReX SDK patch (if clean)
+      - name: Apply UFC3ReX SDK patch & fix MSVC intrinsics for Apple Clang
         working-directory: work/rexglue-sdk
         run: |
           PATCH_FILE="../UFC3ReX/sdk-patch/rexglue-sdk-nightly-20261002-ufc3-fixes.patch"
@@ -121,6 +121,29 @@ jobs:
               echo "::warning::SDK patch did not apply cleanly (may already be applied or fork diverged). Continuing..."
             fi
           fi
+
+          # Replace MSVC-only _byteswap_* intrinsics added by Windows patches with Clang builtins
+          python3 - << 'PYEOF'
+          import pathlib
+          repls = [
+              ("_byteswap_ulong(", "__builtin_bswap32("),
+              ("_byteswap_ushort(", "__builtin_bswap16("),
+              ("_byteswap_uint64(", "__builtin_bswap64("),
+          ]
+          for base in ("src", "include"):
+              p = pathlib.Path(base)
+              if not p.exists():
+                  continue
+              for f in p.rglob("*"):
+                  if f.suffix in (".cpp", ".cc", ".c", ".h", ".hpp", ".mm"):
+                      txt = f.read_text(encoding="utf-8", errors="ignore")
+                      new_txt = txt
+                      for old, new in repls:
+                          new_txt = new_txt.replace(old, new)
+                      if new_txt != txt:
+                          f.write_text(new_txt, encoding="utf-8")
+                          print("Patched MSVC byteswap in:", f)
+          PYEOF
 
       - name: 1/4 Build Host macOS rexglue codegen tool
         working-directory: work/rexglue-sdk
