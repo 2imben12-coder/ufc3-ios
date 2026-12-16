@@ -39,9 +39,9 @@ on:
         default: 'rexglue/rexglue-sdk'
         type: string
       rexglue_sdk_ref:
-        description: 'ReXGlue SDK branch or commit'
+        description: 'ReXGlue SDK branch or commit hash'
         required: false
-        default: 'nightly-20261002-bd833a2a'
+        default: 'bd833a2a'
         type: string
       ios_deployment_target:
         description: 'Minimum iOS version (17.0 for MoltenVK)'
@@ -108,7 +108,12 @@ jobs:
 
           git clone "https://github.com/${{ github.event.inputs.rexglue_sdk_repo }}.git" work/rexglue-sdk
           cd work/rexglue-sdk
-          git checkout "${{ github.event.inputs.rexglue_sdk_ref }}"
+          REF="${{ github.event.inputs.rexglue_sdk_ref }}"
+          if ! git checkout "$REF" 2>/dev/null; then
+            SHORT_HASH="${REF##*-}"
+            echo "Tag/ref '$REF' not found; trying commit hash '$SHORT_HASH'..."
+            git checkout "$SHORT_HASH"
+          fi
           git submodule update --init --recursive
 
       - name: Prepare default.xex (from xex_url or auto-extract from iso_url)
