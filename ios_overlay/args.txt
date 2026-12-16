@@ -1,0 +1,3 @@
+--game_data_root=game
+--ufc3_renderer=emulated
+--ufc3_adaptive_step=true
