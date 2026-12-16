@@ -14,7 +14,7 @@ on:
         default: ''
         type: string
       runner_label:
-        description: 'GitHub macOS runner (macos-15-intel avoids the current arm64 queue shortage)'
+        description: 'GitHub macOS runner (macos-15-intel / macos-26-intel / macos-26 / macos-15)'
         required: false
         default: 'macos-15-intel'
         type: choice
@@ -182,6 +182,38 @@ jobs:
               if changed:
                   cm.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
                   print("Guarded iOS-incompatible subdirectories in:", cm)
+
+          # 4. Guard set_target_properties(vulkan ...) in thirdparty/CMakeLists.txt when vulkan-loader is skipped
+          tp_cm = pathlib.Path("thirdparty/CMakeLists.txt")
+          if tp_cm.exists():
+              tptxt = tp_cm.read_text(encoding="utf-8", errors="ignore")
+              new_tptxt = re.sub(
+                  r'(set_target_properties\s*\(\s*vulkan\b[^)]*\))',
+                  r'if(TARGET vulkan)\n  \1\nendif()',
+                  tptxt,
+                  flags=re.DOTALL
+              )
+              if new_tptxt != tptxt:
+                  tp_cm.write_text(new_tptxt, encoding="utf-8")
+                  print("Guarded set_target_properties(vulkan ...) in thirdparty/CMakeLists.txt")
+
+          # 5. Guard install(TARGETS ... rexglue ...) in cmake/rexglue_install.cmake when rexglue CLI is skipped on iOS
+          inst_cm = pathlib.Path("cmake/rexglue_install.cmake")
+          if inst_cm.exists():
+              itxt = inst_cm.read_text(encoding="utf-8", errors="ignore")
+              new_itxt = re.sub(
+                  r'(install\s*\(\s*TARGETS\s+rexglue\b[^)]*\))',
+                  r'if(TARGET rexglue)\n  \1\nendif()',
+                  itxt,
+                  flags=re.DOTALL
+              )
+              # Also handle case where rexglue is listed alongside other targets in install(TARGETS ...)
+              if new_itxt == itxt and "rexglue" in itxt:
+                  new_itxt = re.sub(r'(\bTARGETS\b[^\)]*)\brexglue\b', r'\1', itxt)
+                  new_itxt += '\nif(TARGET rexglue)\n  install(TARGETS rexglue EXPORT rexglueTargets RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})\nendif()\n'
+              if new_itxt != itxt:
+                  inst_cm.write_text(new_itxt, encoding="utf-8")
+                  print("Guarded rexglue install target in cmake/rexglue_install.cmake")
           PYEOF
 
       - name: 1/4 Build Host macOS rexglue codegen tool only (fast)
