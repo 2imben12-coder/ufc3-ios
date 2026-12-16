@@ -109,7 +109,7 @@ jobs:
           fi
           git submodule update --init --recursive
 
-      - name: Apply UFC3ReX SDK patch & fix Apple Clang / Linker issues
+      - name: Apply UFC3ReX SDK patch & iOS CMake/Clang fixes
         working-directory: work/rexglue-sdk
         run: |
           PATCH_FILE="../UFC3ReX/sdk-patch/rexglue-sdk-nightly-20261002-ufc3-fixes.patch"
@@ -123,7 +123,7 @@ jobs:
           fi
 
           python3 - << 'PYEOF'
-          import pathlib
+          import pathlib, re
 
           # 1. Replace MSVC-only _byteswap_* intrinsics with Clang builtins
           repls = [
@@ -150,19 +150,38 @@ jobs:
           if flags_cpp.exists():
               ftxt = flags_cpp.read_text(encoding="utf-8", errors="ignore")
               if "draw_resolution_scaled_texture_offsets" not in ftxt:
-                  # Also check if it's defined in another non-d3d12 graphics file
                   found_elsewhere = False
                   for gf in pathlib.Path("src/graphics").rglob("*.cpp"):
                       if "d3d12" in gf.parts or gf == flags_cpp:
                           continue
                       if "REXCVAR_DEFINE_BOOL(draw_resolution_scaled_texture_offsets" in gf.read_text(encoding="utf-8", errors="ignore"):
                           found_elsewhere = True
-                          print("Found cvar definition in:", gf)
                           break
                   if not found_elsewhere:
                       ftxt += '\nREXCVAR_DEFINE_BOOL(draw_resolution_scaled_texture_offsets, false, "GPU", "Apply resolution scaled texture offsets");\n'
                       flags_cpp.write_text(ftxt, encoding="utf-8")
                       print("Added missing draw_resolution_scaled_texture_offsets cvar to src/graphics/flags.cpp")
+
+          # 3. Skip vulkan-loader, moltenvk source build, and rexglue codegen CLI when cross-compiling for iOS
+          for cm in pathlib.Path(".").rglob("CMakeLists.txt"):
+              if "thirdparty" in cm.parts and cm.parts[1] not in ("CMakeLists.txt",):
+                  continue
+              txt = cm.read_text(encoding="utf-8", errors="ignore")
+              lines = txt.splitlines()
+              changed = False
+              out_lines = []
+              for line in lines:
+                  if re.search(r'add_subdirectory\s*\(\s*(thirdparty/)?(vulkan-loader|moltenvk)\b', line) and "IOS" not in line:
+                      out_lines.append(f"if(NOT IOS)\n  {line}\nendif()")
+                      changed = True
+                  elif re.search(r'add_subdirectory\s*\(\s*(src/)?rexglue\b', line) and "IOS" not in line:
+                      out_lines.append(f"if(NOT IOS)\n  {line}\nendif()")
+                      changed = True
+                  else:
+                      out_lines.append(line)
+              if changed:
+                  cm.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
+                  print("Guarded iOS-incompatible subdirectories in:", cm)
           PYEOF
 
       - name: 1/4 Build Host macOS rexglue codegen tool only (fast)
@@ -187,6 +206,7 @@ jobs:
           cmake -S . -B out/build/ios-arm64 -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_SYSTEM_NAME=iOS \
+            -DCMAKE_SYSTEM_PROCESSOR=arm64 \
             -DCMAKE_OSX_SYSROOT=iphoneos \
             -DCMAKE_OSX_ARCHITECTURES=arm64 \
             -DCMAKE_OSX_DEPLOYMENT_TARGET="$IOS_DEPLOYMENT_TARGET" \
@@ -285,6 +305,7 @@ jobs:
           cmake -S . -B out/build/ios-arm64 -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_SYSTEM_NAME=iOS \
+            -DCMAKE_SYSTEM_PROCESSOR=arm64 \
             -DCMAKE_OSX_SYSROOT=iphoneos \
             -DCMAKE_OSX_ARCHITECTURES=arm64 \
             -DCMAKE_OSX_DEPLOYMENT_TARGET="$IOS_DEPLOYMENT_TARGET" \
