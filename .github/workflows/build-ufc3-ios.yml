@@ -13,6 +13,16 @@ on:
         required: false
         default: ''
         type: string
+      runner_label:
+        description: 'GitHub macOS runner (macos-15-intel avoids the current arm64 queue shortage)'
+        required: false
+        default: 'macos-15-intel'
+        type: choice
+        options:
+          - macos-15-intel
+          - macos-26-intel
+          - macos-26
+          - macos-15
       ufc3_repo:
         description: 'UFC3ReX repository (fork with iOS/POSIX patches)'
         required: false
@@ -56,7 +66,7 @@ env:
 
 jobs:
   build-ios-ipa:
-    runs-on: macos-15
+    runs-on: ${{ github.event.inputs.runner_label || 'macos-15-intel' }}
     timeout-minutes: 180
 
     steps:
@@ -111,11 +121,11 @@ jobs:
 
           if [ -n "${{ github.event.inputs.xex_url }}" ]; then
             echo "Downloading default.xex directly..."
-            curl -fSL "${{ github.event.inputs.xex_url }}" -o work/UFC3ReX/assets/default.xex
+            curl -fSL -A "Mozilla/5.0" "${{ github.event.inputs.xex_url }}" -o work/UFC3ReX/assets/default.xex
           else
             echo "Downloading ISO/archive from iso_url..."
             mkdir -p tmp_iso/extracted
-            curl -fSL "${{ github.event.inputs.iso_url }}" -o tmp_iso/download.bin
+            curl -fSL -A "Mozilla/5.0" "${{ github.event.inputs.iso_url }}" -o tmp_iso/download.bin
 
             FILE_TYPE=$(file -b tmp_iso/download.bin)
             echo "Detected file type: $FILE_TYPE"
