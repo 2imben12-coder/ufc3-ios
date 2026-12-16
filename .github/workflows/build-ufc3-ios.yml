@@ -93,41 +93,57 @@ jobs:
           command -v 7z >/dev/null || brew install p7zip
           brew list molten-vk >/dev/null 2>&1 || brew install molten-vk
 
-      - name: Clone UFC3ReX & ReXGlue SDK
+      - name: Restore cached ReXGlue SDK (Host + iOS ARM64)
+        id: sdk-cache
+        uses: actions/cache@v4
+        with:
+          path: work/rexglue-sdk/out/install
+          key: rexglue-sdk-v1-${{ runner.os }}-${{ runner.arch }}-${{ github.event.inputs.rexglue_sdk_ref }}-${{ github.event.inputs.mcpu_target }}-${{ github.event.inputs.ios_deployment_target }}-${{ hashFiles('ios_overlay/apply_ios_patches.py') }}
+
+      - name: Clone UFC3ReX (& ReXGlue SDK on cache miss)
         run: |
           mkdir -p work
           git clone --depth 1 --branch "${{ github.event.inputs.ufc3_ref }}" \
             "https://github.com/${{ github.event.inputs.ufc3_repo }}.git" work/UFC3ReX
 
-          git clone "https://github.com/${{ github.event.inputs.rexglue_sdk_repo }}.git" work/rexglue-sdk
-          cd work/rexglue-sdk
-          REF="${{ github.event.inputs.rexglue_sdk_ref }}"
-          if ! git checkout "$REF" 2>/dev/null; then
-            SHORT_HASH="${REF##*-}"
-            echo "Tag/ref '$REF' not found; trying commit hash '$SHORT_HASH'..."
-            git checkout "$SHORT_HASH"
+          if [ "${{ steps.sdk-cache.outputs.cache-hit }}" != "true" ]; then
+            git clone "https://github.com/${{ github.event.inputs.rexglue_sdk_repo }}.git" work/rexglue-sdk
+            cd work/rexglue-sdk
+            REF="${{ github.event.inputs.rexglue_sdk_ref }}"
+            if ! git checkout "$REF" 2>/dev/null; then
+              SHORT_HASH="${REF##*-}"
+              echo "Tag/ref '$REF' not found; trying commit hash '$SHORT_HASH'..."
+              git checkout "$SHORT_HASH"
+            fi
+            git submodule update --init --recursive
+          else
+            echo "SDK cache hit! Skipping rexglue-sdk clone & 20-min build."
           fi
-          git submodule update --init --recursive
 
       - name: Apply UFC3ReX SDK patch & complete iOS ARM64 patches
         run: |
-          PATCH_FILE="work/UFC3ReX/sdk-patch/rexglue-sdk-nightly-20261002-ufc3-fixes.patch"
-          if [ -f "$PATCH_FILE" ]; then
-            if git -C work/rexglue-sdk apply --check "../../$PATCH_FILE" 2>/dev/null; then
-              git -C work/rexglue-sdk apply "../../$PATCH_FILE"
-              echo "Applied UFC3ReX SDK patch cleanly."
-            else
-              echo "::warning::SDK patch did not apply cleanly (may already be applied or fork diverged). Continuing..."
-            fi
-          fi
-
           if [ ! -f "ios_overlay/apply_ios_patches.py" ]; then
             echo "::error::Missing ios_overlay/apply_ios_patches.py in repository!"
             exit 1
           fi
-          python3 ios_overlay/apply_ios_patches.py --sdk work/rexglue-sdk --game work/UFC3ReX
+
+          if [ "${{ steps.sdk-cache.outputs.cache-hit }}" != "true" ]; then
+            PATCH_FILE="work/UFC3ReX/sdk-patch/rexglue-sdk-nightly-20261002-ufc3-fixes.patch"
+            if [ -f "$PATCH_FILE" ]; then
+              if git -C work/rexglue-sdk apply --check "../../$PATCH_FILE" 2>/dev/null; then
+                git -C work/rexglue-sdk apply "../../$PATCH_FILE"
+                echo "Applied UFC3ReX SDK patch cleanly."
+              else
+                echo "::warning::SDK patch did not apply cleanly (may already be applied or fork diverged). Continuing..."
+              fi
+            fi
+            python3 ios_overlay/apply_ios_patches.py --sdk work/rexglue-sdk --game work/UFC3ReX
+          else
+            python3 ios_overlay/apply_ios_patches.py --game work/UFC3ReX
+          fi
 
       - name: 1/4 Build Host macOS rexglue codegen tool only (fast)
+        if: steps.sdk-cache.outputs.cache-hit != 'true'
         working-directory: work/rexglue-sdk
         run: |
           cmake -S . -B out/build/host-macos -G Ninja \
@@ -144,6 +160,7 @@ jobs:
           rm -rf "$HOME/.cmake/packages/rexglue" || true
 
       - name: 2/4 Cross-compile ReXGlue SDK runtime for iOS ARM64
+        if: steps.sdk-cache.outputs.cache-hit != 'true'
         working-directory: work/rexglue-sdk
         run: |
           cmake -S . -B out/build/ios-arm64 -G Ninja \
@@ -176,12 +193,12 @@ jobs:
             local URL="$1"
             local OUT="$2"
             if echo "$URL" | grep -qi "drive\.google\.com"; then
-              python3 -m pip install --quiet --user gdown
+              python3 -m pip install --quiet --user --break-system-packages gdown
               python3 -m gdown --fuzzy "$URL" -O "$OUT"
             elif echo "$URL" | grep -qi "gofile\.io"; then
               mkdir -p tmp_gf
               git clone --depth 1 https://github.com/ltsdw/gofile-downloader.git tmp_gf/dl || true
-              python3 -m pip install --quiet --user requests
+              python3 -m pip install --quiet --user --break-system-packages requests
               GF_DIR="$(pwd)/tmp_gf/out"
               mkdir -p "$GF_DIR"
               GF_DOWNLOAD_DIR="$GF_DIR" python3 tmp_gf/dl/gofile-downloader.py "$URL"
