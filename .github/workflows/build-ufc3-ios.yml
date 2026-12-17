@@ -201,6 +201,10 @@ jobs:
             -DREXGLUE_USE_VULKAN=ON \
             -DREXGLUE_ENABLE_TRACY=OFF \
             -DCMAKE_INSTALL_PREFIX="$PWD/out/install/ios-arm64"
+          if [ "${{ steps.obj-cache.outputs.cache-hit }}" = "true" ] && [ -d "out/build/ios-arm64/CMakeFiles/ufc3_recomp.dir" ]; then
+            echo "Touching cached ufc3_recomp .o/.pch timestamps so Ninja reuses all 281 compiled objects..."
+            find out/build/ios-arm64/CMakeFiles/ufc3_recomp.dir -type f \( -name "*.o" -o -name "*.pch" \) -exec touch {} +
+          fi
           ninja -C out/build/ios-arm64 -j"$JOBS"
           cmake --install out/build/ios-arm64
           rm -rf "$HOME/.cmake/packages/rexglue" || true
@@ -391,10 +395,22 @@ jobs:
               MVK_URL=$(curl -fsSL https://api.github.com/repos/KhronosGroup/MoltenVK/releases/latest | python3 -c "import json,sys; r=json.load(sys.stdin); print(next(a['browser_download_url'] for a in r['assets'] if a['name'].endswith('MoltenVK-all.tar')))")
               curl -fSL "$MVK_URL" -o tmp_mvk/MoltenVK-all.tar
               tar -xf tmp_mvk/MoltenVK-all.tar -C tmp_mvk
-              MVK_BIN=$(find tmp_mvk -path "*dynamic/dylib/iOS*" -name "libMoltenVK.dylib" | head -n 1)
+              MVK_BIN=$(find tmp_mvk -path "*dynamic*ios-arm64*" -name "MoltenVK" -type f 2>/dev/null | head -n 1 || true)
               if [ -z "$MVK_BIN" ]; then
-                MVK_BIN=$(find tmp_mvk -path "*ios-arm64*" -name "libMoltenVK.dylib" | head -n 1)
+                MVK_BIN=$(find tmp_mvk -path "*ios-arm64*" -name "libMoltenVK.dylib" -type f 2>/dev/null | head -n 1 || true)
               fi
+              if [ -z "$MVK_BIN" ]; then
+                MVK_BIN=$(find tmp_mvk -path "*dynamic*iOS*" -name "libMoltenVK.dylib" -type f 2>/dev/null | head -n 1 || true)
+              fi
+              if [ -z "$MVK_BIN" ]; then
+                MVK_BIN=$(find tmp_mvk -path "*ios-arm64*" -name "MoltenVK" -type f 2>/dev/null | head -n 1 || true)
+              fi
+              if [ -z "$MVK_BIN" ]; then
+                echo "::error::Could not locate iOS MoltenVK binary in MoltenVK-all.tar!"
+                find tmp_mvk -maxdepth 6
+                exit 1
+              fi
+              echo "Found official iOS MoltenVK binary: $MVK_BIN"
               cp "$MVK_BIN" "$FW_DIR/libMoltenVK.dylib"
               rm -rf tmp_mvk
             fi
