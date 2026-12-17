@@ -155,7 +155,14 @@ jobs:
             fi
             python3 ios_overlay/apply_ios_patches.py --sdk work/rexglue-sdk --game work/UFC3ReX
           else
+            python3 ios_overlay/apply_ios_patches.py --game work/UFC3ReX --sdk-install work/rexglue-sdk/out/install/ios-arm64
+          fi
+
+          if [ -f "ios_overlay/MiaoLauncher.h" ] && [ -f "ios_overlay/MiaoLauncher.mm" ]; then
+            cp ios_overlay/MiaoLauncher.h work/UFC3ReX/src/MiaoLauncher.h
+            cp ios_overlay/MiaoLauncher.mm work/UFC3ReX/src/MiaoLauncher.mm
             python3 ios_overlay/apply_ios_patches.py --game work/UFC3ReX
+            echo "Copied MiaoLauncher.h & MiaoLauncher.mm into UFC3ReX/src/"
           fi
 
       - name: 1/4 Build Host macOS rexglue codegen tool only (fast)
@@ -199,6 +206,7 @@ jobs:
           rm -rf "$HOME/.cmake/packages/rexglue" || true
           echo "=== Installed iOS ARM64 SDK artifacts ==="
           find out/install/ios-arm64/lib -maxdepth 2 -type f
+          python3 ../../ios_overlay/apply_ios_patches.py --sdk-install out/install/ios-arm64
 
       - name: Save ReXGlue SDK cache immediately (even if later steps fail)
         if: steps.sdk-ready.outputs.ready != 'true'
@@ -299,6 +307,14 @@ jobs:
             work/UFC3ReX/generated
           key: ufc3-codegen-v1-${{ github.event.inputs.ufc3_ref }}-${{ github.event.inputs.rexglue_sdk_ref }}
 
+      - name: Restore cached compiled UFC3 recomp object files (.o)
+        id: obj-cache
+        if: steps.game-cache.outputs.cache-hit == 'true' || github.event.inputs.xex_url != '' || github.event.inputs.iso_url != ''
+        uses: actions/cache/restore@v4
+        with:
+          path: work/UFC3ReX/out/build/ios-arm64/CMakeFiles/ufc3_recomp.dir
+          key: ufc3-recomp-obj-v1-${{ runner.os }}-${{ runner.arch }}-${{ github.event.inputs.ufc3_ref }}-${{ github.event.inputs.mcpu_target }}-${{ github.event.inputs.ios_deployment_target }}
+
       - name: 3b/4 Cross-compile UFC3 for iOS ARM64 (nonative / Vulkan path)
         if: steps.game-cache.outputs.cache-hit == 'true' || github.event.inputs.xex_url != '' || github.event.inputs.iso_url != ''
         working-directory: work/UFC3ReX
@@ -335,11 +351,20 @@ jobs:
             -DUFC3_NATIVE_RENDERER=OFF
           ninja -C out/build/ios-arm64 -j"$JOBS"
 
-      - name: 4/4 Package unsigned UFC3.ipa (with MoltenVK & Miao branding)
+      - name: Save compiled UFC3 recomp object files (.o) cache
+        if: steps.obj-cache.outputs.cache-hit != 'true' && (steps.game-cache.outputs.cache-hit == 'true' || github.event.inputs.xex_url != '' || github.event.inputs.iso_url != '')
+        uses: actions/cache/save@v4
+        with:
+          path: work/UFC3ReX/out/build/ios-arm64/CMakeFiles/ufc3_recomp.dir
+          key: ufc3-recomp-obj-v1-${{ runner.os }}-${{ runner.arch }}-${{ github.event.inputs.ufc3_ref }}-${{ github.event.inputs.mcpu_target }}-${{ github.event.inputs.ios_deployment_target }}
+
+      - name: 4/4 Package unsigned UFC3.ipa (Frameworks/, iOS MoltenVK & Miao Launcher)
         if: steps.game-cache.outputs.cache-hit == 'true' || github.event.inputs.xex_url != '' || github.event.inputs.iso_url != ''
         run: |
           APP_DIR="dist/Payload/UFC3.app"
-          mkdir -p "$APP_DIR"
+          FW_DIR="$APP_DIR/Frameworks"
+          rm -rf dist
+          mkdir -p "$FW_DIR"
 
           GAME_BIN=$(find work/UFC3ReX/out/build/ios-arm64 -type f -perm +111 \( -name "ufc3" -o -name "UFC3*" \) | head -n 1)
           if [ -z "$GAME_BIN" ]; then
@@ -349,23 +374,58 @@ jobs:
           cp "$GAME_BIN" "$APP_DIR/ufc3"
           chmod +x "$APP_DIR/ufc3"
 
-          find work/rexglue-sdk/out/install/ios-arm64 -name "*.dylib" -exec cp {} "$APP_DIR/" \;
+          # Place all runtime dylibs inside UFC3.app/Frameworks/ so ESign/Feather/SideStore/TrollStore/LiveContainer all sign & load them
+          find work/rexglue-sdk/out/install/ios-arm64/lib -maxdepth 2 -name "*.dylib" -exec cp {} "$FW_DIR/" \;
 
+          # Obtain real iOS ARM64 libMoltenVK.dylib (verify platform is iOS, not macOS)
           if [ -f "ios_overlay/libMoltenVK.dylib" ]; then
-            cp "ios_overlay/libMoltenVK.dylib" "$APP_DIR/libMoltenVK.dylib"
+            cp "ios_overlay/libMoltenVK.dylib" "$FW_DIR/libMoltenVK.dylib"
           else
-            MVK_IOS=$(find "$(brew --prefix molten-vk)" -path "*ios-arm64*" -name "libMoltenVK.dylib" | head -n 1 || true)
-            if [ -n "$MVK_IOS" ]; then
-              cp "$MVK_IOS" "$APP_DIR/libMoltenVK.dylib"
+            MVK_IOS=$(find "$(brew --prefix molten-vk)" -path "*ios-arm64*" -name "libMoltenVK.dylib" 2>/dev/null | head -n 1 || true)
+            if [ -n "$MVK_IOS" ] && vtool -show-build "$MVK_IOS" 2>/dev/null | grep -qi "platform IOS"; then
+              cp "$MVK_IOS" "$FW_DIR/libMoltenVK.dylib"
+              echo "Using Homebrew iOS libMoltenVK.dylib: $MVK_IOS"
             else
-              echo "::warning::iOS libMoltenVK.dylib not found automatically. Add ios_overlay/libMoltenVK.dylib to your repo."
+              echo "Downloading official Khronos MoltenVK iOS ARM64 dylib..."
+              mkdir -p tmp_mvk
+              MVK_URL=$(curl -fsSL https://api.github.com/repos/KhronosGroup/MoltenVK/releases/latest | python3 -c "import json,sys; r=json.load(sys.stdin); print(next(a['browser_download_url'] for a in r['assets'] if a['name'].endswith('MoltenVK-all.tar')))")
+              curl -fSL "$MVK_URL" -o tmp_mvk/MoltenVK-all.tar
+              tar -xf tmp_mvk/MoltenVK-all.tar -C tmp_mvk
+              MVK_BIN=$(find tmp_mvk -path "*dynamic/dylib/iOS*" -name "libMoltenVK.dylib" | head -n 1)
+              if [ -z "$MVK_BIN" ]; then
+                MVK_BIN=$(find tmp_mvk -path "*ios-arm64*" -name "libMoltenVK.dylib" | head -n 1)
+              fi
+              cp "$MVK_BIN" "$FW_DIR/libMoltenVK.dylib"
+              rm -rf tmp_mvk
             fi
           fi
 
-          cp ios_overlay/Info.plist "$APP_DIR/Info.plist"
-          cp ios_overlay/args.txt "$APP_DIR/args.txt"
-
+          # Fix install_names and @rpath across binary and all Frameworks/*.dylib
+          install_name_tool -add_rpath "@executable_path/Frameworks" "$APP_DIR/ufc3" 2>/dev/null || true
           install_name_tool -add_rpath "@executable_path" "$APP_DIR/ufc3" 2>/dev/null || true
+
+          for dylib in "$FW_DIR"/*.dylib; do
+            [ -f "$dylib" ] || continue
+            base=$(basename "$dylib")
+            chmod u+w "$dylib"
+            install_name_tool -id "@rpath/$base" "$dylib"
+            # Rewrite any linked references in ufc3 & sibling dylibs pointing to absolute/old paths of this dylib
+            for target in "$APP_DIR/ufc3" "$FW_DIR"/*.dylib; do
+              [ -f "$target" ] || continue
+              old_ref=$(otool -L "$target" | awk -v b="$base" '$1 ~ b {print $1}' | head -n 1 || true)
+              if [ -n "$old_ref" ] && [ "$old_ref" != "@rpath/$base" ]; then
+                install_name_tool -change "$old_ref" "@rpath/$base" "$target" || true
+              fi
+            done
+          done
+
+          cp ios_overlay/Info.plist "$APP_DIR/Info.plist"
+          [ -f "ios_overlay/args.txt" ] && cp ios_overlay/args.txt "$APP_DIR/args.txt"
+
+          echo "=== Verifying ufc3 binary & Frameworks ==="
+          ls -lh "$APP_DIR" "$FW_DIR"
+          otool -L "$APP_DIR/ufc3"
+          vtool -show-build "$FW_DIR/libMoltenVK.dylib" | head -n 10 || true
 
           cd dist
           zip -r -y "../UFC3_iOS_Unsigned.ipa" Payload
