@@ -579,6 +579,14 @@ inline BOOL EnumWindows(WNDENUMPROC, LPARAM) { return TRUE; }
 inline USHORT RtlCaptureStackBackTrace(ULONG, ULONG, PVOID*, ULONG*) { return 0; }
 inline PVOID AddVectoredExceptionHandler(ULONG, void*) { return nullptr; }
 inline ULONG RemoveVectoredExceptionHandler(PVOID) { return 0; }
+inline int localtime_s(struct tm* out, const time_t* t) {
+  return (out && t && localtime_r(t, out)) ? 0 : 1;
+}
+inline int gmtime_s(struct tm* out, const time_t* t) {
+  return (out && t && gmtime_r(t, out)) ? 0 : 1;
+}
+inline const wchar_t* GetCommandLineW() { return L""; }
+inline const char* GetCommandLineA() { return ""; }
 
 inline SIZE_T VirtualQuery(LPCVOID lpAddress, MEMORY_BASIC_INFORMATION* lpBuffer, SIZE_T dwLength) {
   if (!lpBuffer || dwLength < sizeof(MEMORY_BASIC_INFORMATION)) return 0;
@@ -788,6 +796,13 @@ inline bool WaitForSaves(int) { return true; }
 """
         return stub + txt.replace("#pragma once", "", 1) + "\n#endif\n"
     patch_file(src_dir / "save_guard.h", patch_save_guard, "UFC3ReX src/save_guard.h (non-Win32 stub)")
+
+    # 4h. legacy_roster.h: Apple libc++ file_time_type::rep is __int128_t, cast to long long for std::to_string
+    def patch_legacy_roster(txt: str) -> str:
+        old = "std::to_string(e.last_write_time(e2).time_since_epoch().count())"
+        new = "std::to_string(static_cast<long long>(e.last_write_time(e2).time_since_epoch().count()))"
+        return txt.replace(old, new)
+    patch_file(src_dir / "legacy_roster.h", patch_legacy_roster, "UFC3ReX src/legacy_roster.h (cast file_time_type::rep for libc++)")
 
     # 5. ufc3_app.h: default ufc3_renderer to "emulated" on iOS & use writable $HOME/Documents for userdata/cache
     def patch_ufc3_app(txt: str) -> str:
