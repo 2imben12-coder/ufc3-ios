@@ -103,6 +103,18 @@ jobs:
         with:
           path: work/rexglue-sdk/out/install
           key: rexglue-sdk-v1-${{ runner.os }}-${{ runner.arch }}-${{ github.event.inputs.rexglue_sdk_ref }}-${{ github.event.inputs.mcpu_target }}-${{ github.event.inputs.ios_deployment_target }}-${{ hashFiles('ios_overlay/apply_ios_patches.py') }}
+          restore-keys: |
+            rexglue-sdk-v1-${{ runner.os }}-${{ runner.arch }}-${{ github.event.inputs.rexglue_sdk_ref }}-${{ github.event.inputs.mcpu_target }}-${{ github.event.inputs.ios_deployment_target }}-
+
+      - name: Check if restored ReXGlue SDK is complete
+        id: sdk-ready
+        run: |
+          if [ -f "work/rexglue-sdk/out/install/ios-arm64/lib/cmake/rexglue/rexglueConfig.cmake" ] && [ -x "work/rexglue-sdk/out/install/host-macos/bin/rexglue" ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+            echo "ReXGlue SDK restored from cache! Skipping 20-min SDK rebuild."
+          else
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Clone UFC3ReX (& ReXGlue SDK on cache miss)
         run: |
@@ -110,7 +122,7 @@ jobs:
           git clone --depth 1 --branch "${{ github.event.inputs.ufc3_ref }}" \
             "https://github.com/${{ github.event.inputs.ufc3_repo }}.git" work/UFC3ReX
 
-          if [ "${{ steps.sdk-cache.outputs.cache-hit }}" != "true" ]; then
+          if [ "${{ steps.sdk-ready.outputs.ready }}" != "true" ]; then
             git clone "https://github.com/${{ github.event.inputs.rexglue_sdk_repo }}.git" work/rexglue-sdk
             cd work/rexglue-sdk
             REF="${{ github.event.inputs.rexglue_sdk_ref }}"
@@ -131,7 +143,7 @@ jobs:
             exit 1
           fi
 
-          if [ "${{ steps.sdk-cache.outputs.cache-hit }}" != "true" ]; then
+          if [ "${{ steps.sdk-ready.outputs.ready }}" != "true" ]; then
             PATCH_FILE="work/UFC3ReX/sdk-patch/rexglue-sdk-nightly-20261002-ufc3-fixes.patch"
             if [ -f "$PATCH_FILE" ]; then
               if git -C work/rexglue-sdk apply --check "../../$PATCH_FILE" 2>/dev/null; then
@@ -147,7 +159,7 @@ jobs:
           fi
 
       - name: 1/4 Build Host macOS rexglue codegen tool only (fast)
-        if: steps.sdk-cache.outputs.cache-hit != 'true'
+        if: steps.sdk-ready.outputs.ready != 'true'
         working-directory: work/rexglue-sdk
         run: |
           cmake -S . -B out/build/host-macos -G Ninja \
@@ -164,7 +176,7 @@ jobs:
           rm -rf "$HOME/.cmake/packages/rexglue" || true
 
       - name: 2/4 Cross-compile ReXGlue SDK runtime for iOS ARM64
-        if: steps.sdk-cache.outputs.cache-hit != 'true'
+        if: steps.sdk-ready.outputs.ready != 'true'
         working-directory: work/rexglue-sdk
         run: |
           cmake -S . -B out/build/ios-arm64 -G Ninja \
@@ -189,7 +201,7 @@ jobs:
           find out/install/ios-arm64/lib -maxdepth 2 -type f
 
       - name: Save ReXGlue SDK cache immediately (even if later steps fail)
-        if: steps.sdk-cache.outputs.cache-hit != 'true'
+        if: steps.sdk-ready.outputs.ready != 'true'
         uses: actions/cache/save@v4
         with:
           path: work/rexglue-sdk/out/install
@@ -294,17 +306,16 @@ jobs:
           HOST_REXGLUE="$(pwd)/../rexglue-sdk/out/install/host-macos/bin/rexglue"
           IOS_SDK_PREFIX="$(pwd)/../rexglue-sdk/out/install/ios-arm64"
 
-          # Point generated/rexglue.cmake to our host macOS rexglue binary instead of missing iOS rex::rexglue target
+          # Codegen is already done in Step 3a/4 (or restored from cache); turn build-time codegen into a fast no-op
           if [ -f "generated/rexglue.cmake" ]; then
-            python3 - "$HOST_REXGLUE" << 'PYEOF'
-          import pathlib, sys
-          host_bin = sys.argv[1]
+            python3 - << 'PYEOF'
+          import pathlib
           p = pathlib.Path("generated/rexglue.cmake")
           txt = p.read_text(encoding="utf-8", errors="ignore")
-          new_txt = txt.replace("$<TARGET_FILE:rex::rexglue>", host_bin)
+          new_txt = txt.replace("$<TARGET_FILE:rex::rexglue>", "/usr/bin/true")
           if new_txt != txt:
               p.write_text(new_txt, encoding="utf-8")
-              print("Patched generated/rexglue.cmake to use host rexglue:", host_bin)
+              print("Patched generated/rexglue.cmake to skip redundant build-time codegen.")
           PYEOF
           fi
 
