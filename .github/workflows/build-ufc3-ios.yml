@@ -316,8 +316,11 @@ jobs:
         if: steps.game-cache.outputs.cache-hit == 'true' || github.event.inputs.xex_url != '' || github.event.inputs.iso_url != ''
         uses: actions/cache/restore@v4
         with:
-          path: work/UFC3ReX/out/build/ios-arm64/CMakeFiles/ufc3_recomp.dir
-          key: ufc3-recomp-obj-v1-${{ runner.os }}-${{ runner.arch }}-${{ github.event.inputs.ufc3_ref }}-${{ github.event.inputs.mcpu_target }}-${{ github.event.inputs.ios_deployment_target }}
+          path: |
+            work/UFC3ReX/out/build/ios-arm64/CMakeFiles/ufc3_recomp.dir
+            work/UFC3ReX/out/build/ios-arm64/.ninja_log
+            work/UFC3ReX/out/build/ios-arm64/.ninja_deps
+          key: ufc3-recomp-obj-v2-${{ runner.os }}-${{ runner.arch }}-${{ github.event.inputs.ufc3_ref }}-${{ github.event.inputs.mcpu_target }}-${{ github.event.inputs.ios_deployment_target }}
 
       - name: 3b/4 Cross-compile UFC3 for iOS ARM64 (nonative / Vulkan path)
         if: steps.game-cache.outputs.cache-hit == 'true' || github.event.inputs.xex_url != '' || github.event.inputs.iso_url != ''
@@ -359,8 +362,11 @@ jobs:
         if: steps.obj-cache.outputs.cache-hit != 'true' && (steps.game-cache.outputs.cache-hit == 'true' || github.event.inputs.xex_url != '' || github.event.inputs.iso_url != '')
         uses: actions/cache/save@v4
         with:
-          path: work/UFC3ReX/out/build/ios-arm64/CMakeFiles/ufc3_recomp.dir
-          key: ufc3-recomp-obj-v1-${{ runner.os }}-${{ runner.arch }}-${{ github.event.inputs.ufc3_ref }}-${{ github.event.inputs.mcpu_target }}-${{ github.event.inputs.ios_deployment_target }}
+          path: |
+            work/UFC3ReX/out/build/ios-arm64/CMakeFiles/ufc3_recomp.dir
+            work/UFC3ReX/out/build/ios-arm64/.ninja_log
+            work/UFC3ReX/out/build/ios-arm64/.ninja_deps
+          key: ufc3-recomp-obj-v2-${{ runner.os }}-${{ runner.arch }}-${{ github.event.inputs.ufc3_ref }}-${{ github.event.inputs.mcpu_target }}-${{ github.event.inputs.ios_deployment_target }}
 
       - name: 4/4 Package unsigned UFC3.ipa (Frameworks/, iOS MoltenVK & Miao Launcher)
         if: steps.game-cache.outputs.cache-hit == 'true' || github.event.inputs.xex_url != '' || github.event.inputs.iso_url != ''
@@ -381,39 +387,18 @@ jobs:
           # Place all runtime dylibs inside UFC3.app/Frameworks/ so ESign/Feather/SideStore/TrollStore/LiveContainer all sign & load them
           find work/rexglue-sdk/out/install/ios-arm64/lib -maxdepth 2 -name "*.dylib" -exec cp {} "$FW_DIR/" \;
 
-          # Obtain real iOS ARM64 libMoltenVK.dylib (verify platform is iOS, not macOS)
+          # Obtain official Khronos iOS ARM64 MoltenVK.framework (device slice only, never simulator)
           if [ -f "ios_overlay/libMoltenVK.dylib" ]; then
             cp "ios_overlay/libMoltenVK.dylib" "$FW_DIR/libMoltenVK.dylib"
           else
-            MVK_IOS=$(find "$(brew --prefix molten-vk)" -path "*ios-arm64*" -name "libMoltenVK.dylib" 2>/dev/null | head -n 1 || true)
-            if [ -n "$MVK_IOS" ] && vtool -show-build "$MVK_IOS" 2>/dev/null | grep -qi "platform IOS"; then
-              cp "$MVK_IOS" "$FW_DIR/libMoltenVK.dylib"
-              echo "Using Homebrew iOS libMoltenVK.dylib: $MVK_IOS"
-            else
-              echo "Downloading official Khronos MoltenVK iOS ARM64 dylib..."
-              mkdir -p tmp_mvk
-              MVK_URL=$(curl -fsSL https://api.github.com/repos/KhronosGroup/MoltenVK/releases/latest | python3 -c "import json,sys; r=json.load(sys.stdin); print(next(a['browser_download_url'] for a in r['assets'] if a['name'].endswith('MoltenVK-all.tar')))")
-              curl -fSL "$MVK_URL" -o tmp_mvk/MoltenVK-all.tar
-              tar -xf tmp_mvk/MoltenVK-all.tar -C tmp_mvk
-              MVK_BIN=$(find tmp_mvk -path "*dynamic*ios-arm64*" -name "MoltenVK" -type f 2>/dev/null | head -n 1 || true)
-              if [ -z "$MVK_BIN" ]; then
-                MVK_BIN=$(find tmp_mvk -path "*ios-arm64*" -name "libMoltenVK.dylib" -type f 2>/dev/null | head -n 1 || true)
-              fi
-              if [ -z "$MVK_BIN" ]; then
-                MVK_BIN=$(find tmp_mvk -path "*dynamic*iOS*" -name "libMoltenVK.dylib" -type f 2>/dev/null | head -n 1 || true)
-              fi
-              if [ -z "$MVK_BIN" ]; then
-                MVK_BIN=$(find tmp_mvk -path "*ios-arm64*" -name "MoltenVK" -type f 2>/dev/null | head -n 1 || true)
-              fi
-              if [ -z "$MVK_BIN" ]; then
-                echo "::error::Could not locate iOS MoltenVK binary in MoltenVK-all.tar!"
-                find tmp_mvk -maxdepth 6
-                exit 1
-              fi
-              echo "Found official iOS MoltenVK binary: $MVK_BIN"
-              cp "$MVK_BIN" "$FW_DIR/libMoltenVK.dylib"
-              rm -rf tmp_mvk
-            fi
+            echo "Downloading official Khronos MoltenVK iOS ARM64 framework..."
+            mkdir -p tmp_mvk
+            curl -fSL "https://github.com/KhronosGroup/MoltenVK/releases/latest/download/MoltenVK-all.tar" -o tmp_mvk/MoltenVK-all.tar
+            tar -xf tmp_mvk/MoltenVK-all.tar -C tmp_mvk "MoltenVK/MoltenVK/dynamic/MoltenVK.xcframework/ios-arm64/MoltenVK.framework"
+            cp -R "tmp_mvk/MoltenVK/MoltenVK/dynamic/MoltenVK.xcframework/ios-arm64/MoltenVK.framework" "$FW_DIR/MoltenVK.framework"
+            chmod u+w "$FW_DIR/MoltenVK.framework/MoltenVK"
+            install_name_tool -id "@rpath/MoltenVK.framework/MoltenVK" "$FW_DIR/MoltenVK.framework/MoltenVK"
+            rm -rf tmp_mvk
           fi
 
           # Fix install_names and @rpath across binary and all Frameworks/*.dylib
@@ -436,12 +421,12 @@ jobs:
           done
 
           cp ios_overlay/Info.plist "$APP_DIR/Info.plist"
-          [ -f "ios_overlay/args.txt" ] && cp ios_overlay/args.txt "$APP_DIR/args.txt"
+          if [ -f "ios_overlay/args.txt" ]; then cp ios_overlay/args.txt "$APP_DIR/args.txt"; fi
 
           echo "=== Verifying ufc3 binary & Frameworks ==="
           ls -lh "$APP_DIR" "$FW_DIR"
           otool -L "$APP_DIR/ufc3"
-          vtool -show-build "$FW_DIR/libMoltenVK.dylib" | head -n 10 || true
+          vtool -show-build "$FW_DIR/MoltenVK.framework/MoltenVK" | head -n 10 || true
 
           cd dist
           zip -r -y "../UFC3_iOS_Unsigned.ipa" Payload
