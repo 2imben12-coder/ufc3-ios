@@ -4,12 +4,12 @@ on:
   workflow_dispatch:
     inputs:
       xex_url:
-        description: 'URL to default.xex (Direct / Google Drive / Gofile; leave both blank to test SDK build only)'
+        description: 'URL to default.xex (Direct / Google Drive / Gofile; optional if cached)'
         required: false
         default: ''
         type: string
       iso_url:
-        description: 'URL to Xbox 360 USA .iso / .zip / .7z (Direct / Google Drive / Gofile)'
+        description: 'URL to Xbox 360 USA .iso / .zip / .7z (Direct / Google Drive / Gofile; optional if cached)'
         required: false
         default: ''
         type: string
@@ -49,10 +49,14 @@ on:
         default: '17.0'
         type: string
       mcpu_target:
-        description: 'Apple Silicon CPU target (apple-a14 / apple-a15 / apple-a17)'
+        description: 'Apple Silicon CPU target (apple-a14 supports iPhone 12 Pro Max to 17 Pro)'
         required: false
-        default: 'apple-a15'
-        type: string
+        default: 'apple-a14'
+        type: choice
+        options:
+          - apple-a14
+          - apple-a15
+          - apple-a17
       parallel_jobs:
         description: 'Ninja compile jobs (3-4 recommended to avoid OOM on runner)'
         required: false
@@ -95,7 +99,7 @@ jobs:
 
       - name: Restore cached ReXGlue SDK (Host + iOS ARM64)
         id: sdk-cache
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: work/rexglue-sdk/out/install
           key: rexglue-sdk-v1-${{ runner.os }}-${{ runner.arch }}-${{ github.event.inputs.rexglue_sdk_ref }}-${{ github.event.inputs.mcpu_target }}-${{ github.event.inputs.ios_deployment_target }}-${{ hashFiles('ios_overlay/apply_ios_patches.py') }}
@@ -184,8 +188,24 @@ jobs:
           echo "=== Installed iOS ARM64 SDK artifacts ==="
           find out/install/ios-arm64/lib -maxdepth 2 -type f
 
+      - name: Save ReXGlue SDK cache immediately (even if later steps fail)
+        if: steps.sdk-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: work/rexglue-sdk/out/install
+          key: rexglue-sdk-v1-${{ runner.os }}-${{ runner.arch }}-${{ github.event.inputs.rexglue_sdk_ref }}-${{ github.event.inputs.mcpu_target }}-${{ github.event.inputs.ios_deployment_target }}-${{ hashFiles('ios_overlay/apply_ios_patches.py') }}
+
+      - name: Restore cached default.xex & generated C++ (private CI cache)
+        id: game-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            work/UFC3ReX/assets/default.xex
+            work/UFC3ReX/generated
+          key: ufc3-codegen-v1-${{ github.event.inputs.ufc3_ref }}-${{ github.event.inputs.rexglue_sdk_ref }}
+
       - name: Prepare default.xex (supports Direct / Google Drive / Gofile)
-        if: ${{ github.event.inputs.xex_url != '' || github.event.inputs.iso_url != '' }}
+        if: steps.game-cache.outputs.cache-hit != 'true' && (github.event.inputs.xex_url != '' || github.event.inputs.iso_url != '')
         run: |
           mkdir -p work/UFC3ReX/assets
 
@@ -251,17 +271,41 @@ jobs:
           ls -lh work/UFC3ReX/assets/default.xex
           shasum -a 256 work/UFC3ReX/assets/default.xex
 
-      - name: 3/4 Run ReXGlue codegen & cross-compile UFC3 for iOS ARM64 (nonative / Vulkan path)
-        if: ${{ github.event.inputs.xex_url != '' || github.event.inputs.iso_url != '' }}
+      - name: 3a/4 Run ReXGlue codegen (if not cached)
+        if: steps.game-cache.outputs.cache-hit != 'true' && (github.event.inputs.xex_url != '' || github.event.inputs.iso_url != '')
+        working-directory: work/UFC3ReX
+        run: |
+          HOST_REXGLUE="$(pwd)/../rexglue-sdk/out/install/host-macos/bin/rexglue"
+          "$HOST_REXGLUE" codegen ufc3_manifest.toml
+
+      - name: Save default.xex & generated C++ to private CI cache
+        if: steps.game-cache.outputs.cache-hit != 'true' && (github.event.inputs.xex_url != '' || github.event.inputs.iso_url != '')
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            work/UFC3ReX/assets/default.xex
+            work/UFC3ReX/generated
+          key: ufc3-codegen-v1-${{ github.event.inputs.ufc3_ref }}-${{ github.event.inputs.rexglue_sdk_ref }}
+
+      - name: 3b/4 Cross-compile UFC3 for iOS ARM64 (nonative / Vulkan path)
+        if: steps.game-cache.outputs.cache-hit == 'true' || github.event.inputs.xex_url != '' || github.event.inputs.iso_url != ''
         working-directory: work/UFC3ReX
         run: |
           HOST_REXGLUE="$(pwd)/../rexglue-sdk/out/install/host-macos/bin/rexglue"
           IOS_SDK_PREFIX="$(pwd)/../rexglue-sdk/out/install/ios-arm64"
 
-          if [ -x "$HOST_REXGLUE" ] && [ -f "ufc3_manifest.toml" ]; then
-            "$HOST_REXGLUE" codegen ufc3_manifest.toml
-          else
-            echo "::warning::Host rexglue binary or ufc3_manifest.toml not found at expected path; letting CMake handle codegen."
+          # Point generated/rexglue.cmake to our host macOS rexglue binary instead of missing iOS rex::rexglue target
+          if [ -f "generated/rexglue.cmake" ]; then
+            python3 - "$HOST_REXGLUE" << 'PYEOF'
+          import pathlib, sys
+          host_bin = sys.argv[1]
+          p = pathlib.Path("generated/rexglue.cmake")
+          txt = p.read_text(encoding="utf-8", errors="ignore")
+          new_txt = txt.replace("$<TARGET_FILE:rex::rexglue>", host_bin)
+          if new_txt != txt:
+              p.write_text(new_txt, encoding="utf-8")
+              print("Patched generated/rexglue.cmake to use host rexglue:", host_bin)
+          PYEOF
           fi
 
           cmake -S . -B out/build/ios-arm64 -G Ninja \
@@ -281,7 +325,7 @@ jobs:
           ninja -C out/build/ios-arm64 -j"$JOBS"
 
       - name: 4/4 Package unsigned UFC3.ipa (with MoltenVK & Miao branding)
-        if: ${{ github.event.inputs.xex_url != '' || github.event.inputs.iso_url != '' }}
+        if: steps.game-cache.outputs.cache-hit == 'true' || github.event.inputs.xex_url != '' || github.event.inputs.iso_url != ''
         run: |
           APP_DIR="dist/Payload/UFC3.app"
           mkdir -p "$APP_DIR"
@@ -318,7 +362,7 @@ jobs:
           ls -lh UFC3_iOS_Unsigned.ipa
 
       - name: Upload unsigned IPA artifact
-        if: ${{ github.event.inputs.xex_url != '' || github.event.inputs.iso_url != '' }}
+        if: steps.game-cache.outputs.cache-hit == 'true' || github.event.inputs.xex_url != '' || github.event.inputs.iso_url != ''
         uses: actions/upload-artifact@v4
         with:
           name: UFC3_iOS_Unsigned_IPA
