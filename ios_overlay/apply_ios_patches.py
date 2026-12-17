@@ -451,13 +451,30 @@ WIN32_COMPAT_H = r'''#pragma once
 #define _byteswap_uint64(x) __builtin_bswap64(x)
 #endif
 
+using BYTE = uint8_t;
+using USHORT = uint16_t;
 using DWORD = uint32_t;
+using ULONG = uint32_t;
+using LONG = int32_t;
+using ULONGLONG = uint64_t;
 using BOOL = int;
 using HANDLE = void*;
 using HMODULE = void*;
-using SIZE_T = size_t;
-using LPCVOID = const void*;
+using HWND = void*;
+using PVOID = void*;
 using LPVOID = void*;
+using LPCVOID = const void*;
+using SIZE_T = size_t;
+using WPARAM = uintptr_t;
+using LPARAM = intptr_t;
+using WNDENUMPROC = BOOL (*)(HWND, LPARAM);
+
+#ifndef CALLBACK
+#define CALLBACK
+#endif
+#ifndef WM_CLOSE
+#define WM_CLOSE 0x0010
+#endif
 
 #ifndef TRUE
 #define TRUE 1
@@ -483,9 +500,23 @@ using LPVOID = void*;
 #ifndef PAGE_READWRITE
 #define PAGE_READWRITE 0x04
 #endif
+#ifndef PAGE_WRITECOPY
+#define PAGE_WRITECOPY 0x08
+#endif
+#ifndef PAGE_EXECUTE_READ
+#define PAGE_EXECUTE_READ 0x20
+#endif
+#ifndef PAGE_EXECUTE_READWRITE
+#define PAGE_EXECUTE_READWRITE 0x40
+#endif
 #ifndef PAGE_GUARD
 #define PAGE_GUARD 0x100
 #endif
+
+struct FILETIME {
+  DWORD dwLowDateTime;
+  DWORD dwHighDateTime;
+};
 
 struct MEMORY_BASIC_INFORMATION {
   void* BaseAddress;
@@ -527,6 +558,27 @@ inline void* GetProcAddress(HMODULE, const char* name) {
   return dlsym(RTLD_DEFAULT, name);
 }
 inline BOOL CloseHandle(HANDLE) { return TRUE; }
+inline HANDLE GetCurrentProcess() { return nullptr; }
+inline BOOL GetProcessTimes(HANDLE, FILETIME* c, FILETIME* e, FILETIME* k, FILETIME* u) {
+  if (c) *c = {};
+  if (e) *e = {};
+  if (k) *k = {};
+  if (u) *u = {};
+  return FALSE;
+}
+inline void GetSystemTimeAsFileTime(FILETIME* ft) {
+  if (ft) *ft = {};
+}
+inline DWORD GetWindowThreadProcessId(HWND, DWORD* pid) {
+  if (pid) *pid = 0;
+  return 0;
+}
+inline BOOL IsWindowVisible(HWND) { return FALSE; }
+inline BOOL PostMessageW(HWND, unsigned int, WPARAM, LPARAM) { return FALSE; }
+inline BOOL EnumWindows(WNDENUMPROC, LPARAM) { return TRUE; }
+inline USHORT RtlCaptureStackBackTrace(ULONG, ULONG, PVOID*, ULONG*) { return 0; }
+inline PVOID AddVectoredExceptionHandler(ULONG, void*) { return nullptr; }
+inline ULONG RemoveVectoredExceptionHandler(PVOID) { return 0; }
 
 inline SIZE_T VirtualQuery(LPCVOID lpAddress, MEMORY_BASIC_INFORMATION* lpBuffer, SIZE_T dwLength) {
   if (!lpBuffer || dwLength < sizeof(MEMORY_BASIC_INFORMATION)) return 0;
@@ -657,22 +709,68 @@ class MusicPlayer {
         return "#pragma once\n#if !defined(_WIN32)\n// perf_probe is Windows-only diagnostic\n#else\n" + txt.replace("#pragma once", "", 1) + "\n#endif\n"
     patch_file(src_dir / "perf_probe.h", patch_perf_probe, "UFC3ReX src/perf_probe.h (non-Win32 no-op)")
 
-    # 4d. anim_probe.h: uses CreateToolhelp32Snapshot / SuspendThread / DR registers; no-op on non-Windows
+    # 4d. anim_probe.h: uses CreateToolhelp32Snapshot / SuspendThread / DR registers; no-op stub on non-Windows
     def patch_anim_probe(txt: str) -> str:
         if "#if !defined(_WIN32)" in txt:
             return txt
-        return "#pragma once\n#if !defined(_WIN32)\n// anim_probe is Windows-only diagnostic\n#else\n" + txt.replace("#pragma once", "", 1) + "\n#endif\n"
-    patch_file(src_dir / "anim_probe.h", patch_anim_probe, "UFC3ReX src/anim_probe.h (non-Win32 no-op)")
+        stub = """#pragma once
+#if !defined(_WIN32)
+#include <array>
+#include <cstdint>
+namespace ufc3_anim_probe {
+struct Hit {
+  uint64_t rip = 0;
+  uint32_t n = 0;
+  uint32_t slot_bits = 0;
+};
+inline void* g_veh = nullptr;
+inline void* Handler = nullptr;
+inline uint32_t g_watch_va[4] = {};
+inline std::array<Hit, 1> g_hits{};
+inline void SetWatchpoints(const uint64_t*, int) {}
+inline void ReportWriters() {}
+inline void Frame(uint8_t*) {}
+}  // namespace ufc3_anim_probe
+#else
+"""
+        return stub + txt.replace("#pragma once", "", 1) + "\n#endif\n"
+    patch_file(src_dir / "anim_probe.h", patch_anim_probe, "UFC3ReX src/anim_probe.h (non-Win32 stub)")
 
-    # 4e. career_reveal.h: GetWindowsDirectoryW font lookup -> skip on non-Windows
+    # 4e. career_reveal.h: GetWindowsDirectoryW font lookup -> guard entire ConfigureFonts body on non-Windows
     def patch_career_reveal(txt: str) -> str:
         if "#if !defined(_WIN32)" in txt:
             return txt
-        return txt.replace(
-            "  wchar_t win[MAX_PATH] = {};\n  if (!GetWindowsDirectoryW(win, MAX_PATH)) return;",
-            "#if !defined(_WIN32)\n  return;\n#else\n  wchar_t win[MAX_PATH] = {};\n  if (!GetWindowsDirectoryW(win, MAX_PATH)) return;\n#endif"
+        sig = "inline void ConfigureFonts(ImFontAtlas* atlas) {"
+        end_marker = "// ReXApp::OnCreateDialogs."
+        i1 = txt.find(sig)
+        i2 = txt.find(end_marker)
+        if i1 != -1 and i2 != -1:
+            brace_end = txt.rfind("}", i1, i2)
+            if brace_end != -1:
+                body = txt[i1 + len(sig):brace_end]
+                wrapped = (
+                    sig + "\n#if !defined(_WIN32)\n  (void)atlas;\n  return;\n#else"
+                    + body + "#endif\n}"
+                )
+                return txt[:i1] + wrapped + txt[brace_end + 1:]
+        return txt
+    patch_file(src_dir / "career_reveal.h", patch_career_reveal, "UFC3ReX src/career_reveal.h (guard ConfigureFonts)")
+
+    # 4g. shader_patch.h: strip MSVC __try / __except SEH on non-Windows
+    def patch_shader_patch(txt: str) -> str:
+        if "#if defined(_WIN32)" in txt and "__try" in txt and "EXCEPTION_EXECUTE_HANDLER" in txt:
+            if "// iOS SEH guarded" in txt:
+                return txt
+        txt = txt.replace(
+            "  __try {",
+            "#if defined(_WIN32)  // iOS SEH guarded\n  __try {\n#endif"
         )
-    patch_file(src_dir / "career_reveal.h", patch_career_reveal, "UFC3ReX src/career_reveal.h (skip GetWindowsDirectoryW)")
+        txt = txt.replace(
+            "  } __except (EXCEPTION_EXECUTE_HANDLER) {\n    return false;\n  }",
+            "#if defined(_WIN32)\n  } __except (EXCEPTION_EXECUTE_HANDLER) {\n    return false;\n  }\n#endif"
+        )
+        return txt
+    patch_file(src_dir / "shader_patch.h", patch_shader_patch, "UFC3ReX src/shader_patch.h (guard MSVC __try/__except)")
 
     # 4f. save_guard.h: Win32 CreateFileW/FlushFileBuffers/ReadFile heavy; provide clean POSIX stub on non-Windows
     def patch_save_guard(txt: str) -> str:
