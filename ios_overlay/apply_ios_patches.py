@@ -643,6 +643,13 @@ def patch_ufc3_game(game_dir: pathlib.Path) -> None:
 if(NOT WIN32)
     target_compile_options(ufc3 PRIVATE -include "${CMAKE_CURRENT_SOURCE_DIR}/src/win32_compat_ios.h")
 endif()
+if(APPLE AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/MiaoLauncher.mm")
+    enable_language(OBJCXX)
+    target_sources(ufc3 PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/MiaoLauncher.mm")
+    set_source_files_properties("${CMAKE_CURRENT_SOURCE_DIR}/src/MiaoLauncher.mm" PROPERTIES
+        COMPILE_FLAGS "-fobjc-arc")
+    target_link_libraries(ufc3 PRIVATE "-framework UniformTypeIdentifiers")
+endif()
 """
         return txt.replace(
             "rexglue_setup_target(ufc3 GPU_PLUGINS xenos)",
@@ -858,17 +865,125 @@ std::atomic<uint64_t> g_ufc_reel_len_ms{0};
     patch_file(src_dir / "main.cpp", patch_main_cpp, "UFC3ReX src/main.cpp (define 3 non-native linker symbols)")
 
 
+def patch_sdk_install_launcher(sdk_install_dir: pathlib.Path) -> None:
+    """Update installed share/rexglue/windowed_app_main_sdl.cpp to launch MiaoLauncher & log to miaoufc3.log."""
+    sdl_main = sdk_install_dir / "share" / "rexglue" / "windowed_app_main_sdl.cpp"
+    if not sdl_main.exists():
+        print(f"[SKIP] {sdl_main} not found")
+        return
+
+    def patch_ios_main(src: str) -> str:
+        if "MiaoLauncherShowAndWait" in src:
+            return src
+        marker = "static int iOSMain(int argc, char* argv[]) {"
+        end_marker = "int main(int argc, char* argv[]) {"
+        i1 = src.find(marker)
+        i2 = src.find(end_marker, i1)
+        if i1 == -1 or i2 == -1:
+            print("[WARN] Could not locate iOSMain block in windowed_app_main_sdl.cpp")
+            return src
+        new_ios_main = r"""extern "C" void MiaoLauncherShowAndWait(const char* docs_dir_utf8, const char* last_error_utf8);
+
+static int iOSMain(int argc, char* argv[]) {
+  const char* home = std::getenv("HOME");
+  std::filesystem::path docs_dir;
+  if (home && home[0]) {
+    docs_dir = std::filesystem::path(home) / "Documents";
+  } else {
+    docs_dir = rex::filesystem::GetExecutableFolder();
+  }
+  std::error_code ec;
+  std::filesystem::create_directories(docs_dir / "assets", ec);
+  std::filesystem::create_directories(docs_dir / "mods", ec);
+  std::filesystem::create_directories(docs_dir / "userdata" / "cache", ec);
+  chdir(docs_dir.c_str());
+
+  // Redirect stdout/stderr directly to Documents/miaoufc3.log so users can read/share it in Files & Launcher
+  std::filesystem::path log_file = docs_dir / "miaoufc3.log";
+  std::freopen(log_file.c_str(), "a", stdout);
+  std::freopen(log_file.c_str(), "a", stderr);
+  std::setvbuf(stdout, nullptr, _IOLBF, 0);
+  std::setvbuf(stderr, nullptr, _IONBF, 0);
+  std::fprintf(stdout, "\n=== Miao UFC3 iOS Launch (Port by Miaomiaocutene) ===\n");
+  std::fflush(stdout);
+
+  std::string last_error;
+  while (true) {
+    MiaoLauncherShowAndWait(docs_dir.c_str(), last_error.empty() ? nullptr : last_error.c_str());
+
+    std::vector<std::string> owned_args;
+    if (argc > 0 && argv && argv[0]) {
+      owned_args.emplace_back(argv[0]);
+    } else {
+      owned_args.emplace_back("ufc3");
+    }
+    for (int i = 1; i < argc; ++i) {
+      if (argv[i]) owned_args.emplace_back(argv[i]);
+    }
+
+    std::filesystem::path args_file = docs_dir / "args.txt";
+    if (!std::filesystem::exists(args_file, ec)) {
+      args_file = rex::filesystem::GetExecutableFolder() / "args.txt";
+    }
+    bool has_log_arg = false;
+    if (std::filesystem::exists(args_file, ec)) {
+      std::ifstream f(args_file);
+      std::string line;
+      while (std::getline(f, line)) {
+        if (line.empty() || line[0] == '#') continue;
+        std::istringstream iss(line);
+        std::string tok;
+        while (iss >> tok) {
+          if (!tok.empty() && tok[0] == '#') break;
+          if (tok.rfind("--log_file=", 0) == 0) has_log_arg = true;
+          owned_args.push_back(tok);
+        }
+      }
+    }
+    if (!has_log_arg) {
+      owned_args.push_back(std::string("--log_file=") + log_file.string());
+    }
+
+    std::vector<char*> argv_ptrs;
+    argv_ptrs.reserve(owned_args.size());
+    for (auto& s : owned_args) {
+      argv_ptrs.push_back(s.data());
+    }
+
+    std::fprintf(stdout, "[MiaoLauncher] Starting UFC3 with %zu args...\n", argv_ptrs.size());
+    std::fflush(stdout);
+    int rc = RunWindowedApp(static_cast<int>(argv_ptrs.size()), argv_ptrs.data());
+    std::fprintf(stdout, "[MiaoLauncher] RunWindowedApp returned %d\n", rc);
+    std::fflush(stdout);
+
+    if (rc == 0) {
+      return 0;
+    }
+    last_error = "Engine exited with code " + std::to_string(rc) +
+                 ". Open miaoufc3.log tab to view details (or check assets/default.xex).";
+  }
+}
+
+"""
+        return src[:i1] + new_ios_main + src[i2:]
+
+    patch_file(sdl_main, patch_ios_main, "Installed SDK windowed_app_main_sdl.cpp (MiaoLauncher + miaoufc3.log)")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Apply iOS ARM64 patches to ReXGlue SDK and UFC3ReX")
     ap.add_argument("--sdk", type=pathlib.Path, help="Path to rexglue-sdk checkout")
+    ap.add_argument("--sdk-install", type=pathlib.Path, help="Path to installed ios-arm64 rexglue-sdk prefix")
     ap.add_argument("--game", type=pathlib.Path, help="Path to UFC3ReX checkout")
     args = ap.parse_args()
 
-    if not args.sdk and not args.game:
-        ap.error("Provide --sdk and/or --game")
+    if not args.sdk and not args.game and not args.sdk_install:
+        ap.error("Provide --sdk, --sdk-install, and/or --game")
 
     if args.sdk:
         patch_rexglue_sdk(args.sdk)
+    if args.sdk_install:
+        patch_sdk_install_launcher(args.sdk_install)
     if args.game:
         patch_ufc3_game(args.game)
     print("\n=== All iOS patches applied successfully! ===")
