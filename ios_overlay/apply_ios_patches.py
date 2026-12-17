@@ -843,6 +843,20 @@ inline bool WaitForSaves(int) { return true; }
         return txt
     patch_file(src_dir / "ufc3_app.h", patch_ufc3_app, "UFC3ReX src/ufc3_app.h (iOS emulated renderer & writable Documents)")
 
+    # 6. main.cpp: define the 3 symbols normally provided by native/reblue when UFC3_NATIVE_RENDERER=OFF
+    def patch_main_cpp(txt: str) -> str:
+        if "g_ufc_reel_start_ms" in txt:
+            return txt
+        stub = """
+#if !defined(UFC3_NATIVE_HOOKS)
+REXCVAR_DEFINE_BOOL(ufc3_knuckle_trace, false, "ufc3", "Stub for non-native renderer build");
+std::atomic<uint64_t> g_ufc_reel_start_ms{0};
+std::atomic<uint64_t> g_ufc_reel_len_ms{0};
+#endif
+"""
+        return txt + stub
+    patch_file(src_dir / "main.cpp", patch_main_cpp, "UFC3ReX src/main.cpp (define 3 non-native linker symbols)")
+
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Apply iOS ARM64 patches to ReXGlue SDK and UFC3ReX")
