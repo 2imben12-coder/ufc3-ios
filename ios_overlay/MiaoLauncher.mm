@@ -807,3 +807,61 @@ extern "C" void MiaoLauncherShowAndWait(const char* docs_dir_utf8, const char* l
     window = nil;
   }
 }
+
+// ============================================================================
+// Dedicated UIApplicationDelegate (MiaoAppDelegate)
+// Avoids duplicate Objective-C class collision on SDLUIKitDelegate when both
+// ufc3 and rexruntime.framework statically link libSDL3.a.
+// ============================================================================
+static int g_miao_argc = 0;
+static char** g_miao_argv = nullptr;
+static int (*g_miao_main_fn)(int, char**) = nullptr;
+
+@interface MiaoAppDelegate : UIResponder <UIApplicationDelegate>
+@property (nonatomic, strong) UIWindow* window;
+@end
+
+@implementation MiaoAppDelegate
+
+- (BOOL)application:(UIApplication*)application didFinishLaunchingWithOptions:(NSDictionary*)launchOptions {
+  (void)application;
+  (void)launchOptions;
+
+  // Provide an immediate root window so iOS 17-26 completes app launch cleanly
+  self.window = [[UIWindow alloc] initWithFrame:[UIScreen mainScreen].bounds];
+  UIViewController* splash = [[UIViewController alloc] init];
+  splash.view.backgroundColor = MiaoColor(0xFFF5F8, 1.0);
+  self.window.rootViewController = splash;
+  [self.window makeKeyAndVisible];
+
+  dispatch_async(dispatch_get_main_queue(), ^{
+    if (g_miao_main_fn) {
+      int rc = g_miao_main_fn(g_miao_argc, g_miao_argv);
+      (void)rc;
+    }
+  });
+  return YES;
+}
+
+@end
+
+extern "C" int MiaoRunApp(int argc, char* argv[], int (*main_fn)(int, char**)) {
+  @autoreleasepool {
+    // Write an immediate boot marker to Documents/miaoufc3.log before UIKit starts
+    NSArray<NSString*>* dirs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
+    if (dirs.count > 0) {
+      NSString* logPath = [dirs.firstObject stringByAppendingPathComponent:@"miaoufc3.log"];
+      FILE* f = fopen(logPath.UTF8String, "a");
+      if (f) {
+        fprintf(f, "\n[MiaoBoot] MiaoRunApp entered -> launching MiaoAppDelegate (Port by Miaomiaocutene)\n");
+        fflush(f);
+        fclose(f);
+      }
+    }
+
+    g_miao_argc = argc;
+    g_miao_argv = argv;
+    g_miao_main_fn = main_fn;
+    return UIApplicationMain(argc, argv, nil, NSStringFromClass([MiaoAppDelegate class]));
+  }
+}

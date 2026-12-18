@@ -873,16 +873,20 @@ def patch_sdk_install_launcher(sdk_install_dir: pathlib.Path) -> None:
         return
 
     def patch_ios_main(src: str) -> str:
-        if "MiaoLauncherShowAndWait" in src:
+        if "MiaoRunApp" in src:
             return src
-        marker = "static int iOSMain(int argc, char* argv[]) {"
-        end_marker = "int main(int argc, char* argv[]) {"
+        marker = 'extern "C" void MiaoLauncherShowAndWait'
         i1 = src.find(marker)
-        i2 = src.find(end_marker, i1)
+        if i1 == -1:
+            marker = "static int iOSMain(int argc, char* argv[]) {"
+            i1 = src.find(marker)
+        end_marker = "#else"
+        i2 = src.find(end_marker, i1) if i1 != -1 else -1
         if i1 == -1 or i2 == -1:
-            print("[WARN] Could not locate iOSMain block in windowed_app_main_sdl.cpp")
+            print("[WARN] Could not locate iOSMain/main block in windowed_app_main_sdl.cpp")
             return src
         new_ios_main = r"""extern "C" void MiaoLauncherShowAndWait(const char* docs_dir_utf8, const char* last_error_utf8);
+extern "C" int MiaoRunApp(int argc, char* argv[], int (*main_fn)(int, char**));
 
 static int iOSMain(int argc, char* argv[]) {
   const char* home = std::getenv("HOME");
@@ -952,6 +956,7 @@ static int iOSMain(int argc, char* argv[]) {
 
     std::fprintf(stdout, "[MiaoLauncher] Starting UFC3 with %zu args...\n", argv_ptrs.size());
     std::fflush(stdout);
+    SDL_SetMainReady();
     int rc = RunWindowedApp(static_cast<int>(argv_ptrs.size()), argv_ptrs.data());
     std::fprintf(stdout, "[MiaoLauncher] RunWindowedApp returned %d\n", rc);
     std::fflush(stdout);
@@ -962,6 +967,10 @@ static int iOSMain(int argc, char* argv[]) {
     last_error = "Engine exited with code " + std::to_string(rc) +
                  ". Open miaoufc3.log tab to view details (or check assets/default.xex).";
   }
+}
+
+int main(int argc, char* argv[]) {
+  return MiaoRunApp(argc, argv, iOSMain);
 }
 
 """
