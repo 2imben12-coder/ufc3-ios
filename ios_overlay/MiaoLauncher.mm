@@ -161,7 +161,7 @@ static UIImage* MiaoLoadAppIcon(void) {
 // ============================================================================
 // MK11-style Liquid Glass Row Container
 // ============================================================================
-@interface MiaoGlassRow : UIView
+@interface MiaoGlassRow : UIView <UIGestureRecognizerDelegate>
 @property (nonatomic, strong) UIVisualEffectView* blurView;
 @property (nonatomic, strong) UIView* tintOverlay;
 @property (nonatomic, strong) UIImageView* iconView;
@@ -191,6 +191,7 @@ static UIImage* MiaoLoadAppIcon(void) {
     UIBlurEffect* blur = [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterialDark];
     _blurView = [[UIVisualEffectView alloc] initWithEffect:blur];
     _blurView.translatesAutoresizingMaskIntoConstraints = NO;
+    _blurView.userInteractionEnabled = NO;
     [self addSubview:_blurView];
 
     _tintOverlay = [[UIView alloc] init];
@@ -270,9 +271,22 @@ static UIImage* MiaoLoadAppIcon(void) {
 
     UITapGestureRecognizer* tap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(handleRowTap)];
     tap.cancelsTouchesInView = NO;
+    tap.delegate = self;
     [self addGestureRecognizer:tap];
   }
   return self;
+}
+
+- (BOOL)gestureRecognizer:(UIGestureRecognizer*)gestureRecognizer shouldReceiveTouch:(UITouch*)touch {
+  (void)gestureRecognizer;
+  UIView* v = touch.view;
+  while (v && v != self) {
+    if ([v isKindOfClass:[UIControl class]] || [v isKindOfClass:[MiaoPillSegment class]]) {
+      return NO;
+    }
+    v = v.superview;
+  }
+  return self.onRowTapped != nil;
 }
 
 - (void)handleInfoTap {
@@ -1220,7 +1234,10 @@ extern "C" void MiaoLauncherShowAndWait(const char* docs_dir_utf8, const char* l
     [window makeKeyAndVisible];
 
     while (!done) {
-      CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, true);
+      @autoreleasepool {
+        [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode
+                                 beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.02]];
+      }
     }
 
     window.hidden = YES;
@@ -1231,28 +1248,30 @@ extern "C" void MiaoLauncherShowAndWait(const char* docs_dir_utf8, const char* l
 
 // ============================================================================
 // Dedicated UIApplicationDelegate + UIWindowSceneDelegate (iOS 17-27 compliant)
+// IMPORTANT: Never run g_miao_main_fn inside dispatch_async(dispatch_get_main_queue())
+// because spinning a modal runloop inside a GCD main-queue block deadlocks UIKit's
+// internal main-queue dispatches (UIMenu, UIAlertController, UIDocumentPicker).
+// Using performSelector:afterDelay: schedules on NSRunLoop while keeping GCD main queue FREE!
 // ============================================================================
 static int g_miao_argc = 0;
 static char** g_miao_argv = nullptr;
 static int (*g_miao_main_fn)(int, char**) = nullptr;
-
-static void MiaoStartMainOnce(void) {
-  static dispatch_once_t onceToken;
-  dispatch_once(&onceToken, ^{
-    dispatch_async(dispatch_get_main_queue(), ^{
-      if (g_miao_main_fn) {
-        int rc = g_miao_main_fn(g_miao_argc, g_miao_argv);
-        (void)rc;
-      }
-    });
-  });
-}
+static BOOL g_miao_main_started = NO;
 
 @interface MiaoSceneDelegate : UIResponder <UIWindowSceneDelegate>
 @property (nonatomic, strong) UIWindow* window;
 @end
 
 @implementation MiaoSceneDelegate
+
+- (void)miaoStartMainOnRunLoop {
+  if (g_miao_main_started) return;
+  g_miao_main_started = YES;
+  if (g_miao_main_fn) {
+    int rc = g_miao_main_fn(g_miao_argc, g_miao_argv);
+    (void)rc;
+  }
+}
 
 - (void)scene:(UIScene*)scene
     willConnectToSession:(UISceneSession*)session
@@ -1266,7 +1285,7 @@ static void MiaoStartMainOnce(void) {
   splash.view.backgroundColor = MiaoColor(0x280D1F, 1.0);
   self.window.rootViewController = splash;
   [self.window makeKeyAndVisible];
-  MiaoStartMainOnce();
+  [self performSelector:@selector(miaoStartMainOnRunLoop) withObject:nil afterDelay:0.05];
 }
 
 @end
