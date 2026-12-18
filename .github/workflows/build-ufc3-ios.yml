@@ -201,10 +201,6 @@ jobs:
             -DREXGLUE_USE_VULKAN=ON \
             -DREXGLUE_ENABLE_TRACY=OFF \
             -DCMAKE_INSTALL_PREFIX="$PWD/out/install/ios-arm64"
-          if [ "${{ steps.obj-cache.outputs.cache-hit }}" = "true" ] && [ -d "out/build/ios-arm64/CMakeFiles/ufc3_recomp.dir" ]; then
-            echo "Touching cached ufc3_recomp .o/.pch timestamps so Ninja reuses all 281 compiled objects..."
-            find out/build/ios-arm64/CMakeFiles/ufc3_recomp.dir -type f \( -name "*.o" -o -name "*.pch" \) -exec touch {} +
-          fi
           ninja -C out/build/ios-arm64 -j"$JOBS"
           cmake --install out/build/ios-arm64
           rm -rf "$HOME/.cmake/packages/rexglue" || true
@@ -356,6 +352,12 @@ jobs:
             -DCMAKE_PREFIX_PATH="$IOS_SDK_PREFIX" \
             -DCMAKE_FIND_ROOT_PATH="$IOS_SDK_PREFIX" \
             -DUFC3_NATIVE_RENDERER=OFF
+
+          if [ "${{ steps.obj-cache.outputs.cache-hit }}" = "true" ] && [ -d "out/build/ios-arm64/CMakeFiles/ufc3_recomp.dir" ]; then
+            echo "Touching cached ufc3_recomp .o/.pch timestamps so Ninja reuses all 281 compiled objects..."
+            find out/build/ios-arm64/CMakeFiles/ufc3_recomp.dir -type f \( -name "*.o" -o -name "*.pch" \) -exec touch {} +
+          fi
+
           ninja -C out/build/ios-arm64 -j"$JOBS"
 
       - name: Save compiled UFC3 recomp object files (.o) cache
@@ -368,7 +370,7 @@ jobs:
             work/UFC3ReX/out/build/ios-arm64/.ninja_deps
           key: ufc3-recomp-obj-v2-${{ runner.os }}-${{ runner.arch }}-${{ github.event.inputs.ufc3_ref }}-${{ github.event.inputs.mcpu_target }}-${{ github.event.inputs.ios_deployment_target }}
 
-      - name: 4/4 Package unsigned UFC3.ipa (Frameworks/, iOS MoltenVK & Miao Launcher)
+      - name: 4/4 Package unsigned UFC3.ipa (Proper .framework bundles, AppIcon, iOS MoltenVK & Miao Launcher)
         if: steps.game-cache.outputs.cache-hit == 'true' || github.event.inputs.xex_url != '' || github.event.inputs.iso_url != ''
         run: |
           APP_DIR="dist/Payload/UFC3.app"
@@ -384,48 +386,128 @@ jobs:
           cp "$GAME_BIN" "$APP_DIR/ufc3"
           chmod +x "$APP_DIR/ufc3"
 
-          # Place all runtime dylibs inside UFC3.app/Frameworks/ so ESign/Feather/SideStore/TrollStore/LiveContainer all sign & load them
-          find work/rexglue-sdk/out/install/ios-arm64/lib -maxdepth 2 -name "*.dylib" -exec cp {} "$FW_DIR/" \;
+          # Helper: wrap a bare iOS .dylib into a proper .framework bundle with Info.plist
+          # so SideStore, AltStore, Sideloadly, ESign, Feather, TrollStore & LiveContainer ALL sign and load it cleanly!
+          wrap_dylib_as_framework() {
+            local SRC_DYLIB="$1"
+            local FW_NAME="$2"
+            local BUNDLE_ID="$3"
+            local TARGET_FW="$FW_DIR/${FW_NAME}.framework"
+            mkdir -p "$TARGET_FW"
+            cp "$SRC_DYLIB" "$TARGET_FW/$FW_NAME"
+            chmod 755 "$TARGET_FW/$FW_NAME"
+            cat > "$TARGET_FW/Info.plist" << PLISTEOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleDevelopmentRegion</key>
+            <string>en</string>
+            <key>CFBundleExecutable</key>
+            <string>${FW_NAME}</string>
+            <key>CFBundleIdentifier</key>
+            <string>${BUNDLE_ID}</string>
+            <key>CFBundleInfoDictionaryVersion</key>
+            <string>6.0</string>
+            <key>CFBundleName</key>
+            <string>${FW_NAME}</string>
+            <key>CFBundlePackageType</key>
+            <string>FMWK</string>
+            <key>CFBundleShortVersionString</key>
+            <string>1.0.0</string>
+            <key>CFBundleVersion</key>
+            <string>1</string>
+            <key>MinimumOSVersion</key>
+            <string>${IOS_DEPLOYMENT_TARGET}</string>
+            <key>CFBundleSupportedPlatforms</key>
+            <array>
+              <string>iPhoneOS</string>
+            </array>
+          </dict>
+          </plist>
+          PLISTEOF
+            install_name_tool -id "@rpath/${FW_NAME}.framework/${FW_NAME}" "$TARGET_FW/$FW_NAME"
+          }
 
-          # Obtain official Khronos iOS ARM64 MoltenVK.framework (device slice only, never simulator)
-          if [ -f "ios_overlay/libMoltenVK.dylib" ]; then
-            cp "ios_overlay/libMoltenVK.dylib" "$FW_DIR/libMoltenVK.dylib"
-          else
-            echo "Downloading official Khronos MoltenVK iOS ARM64 framework..."
-            mkdir -p tmp_mvk
-            curl -fSL "https://github.com/KhronosGroup/MoltenVK/releases/latest/download/MoltenVK-all.tar" -o tmp_mvk/MoltenVK-all.tar
-            tar -xf tmp_mvk/MoltenVK-all.tar -C tmp_mvk "MoltenVK/MoltenVK/dynamic/MoltenVK.xcframework/ios-arm64/MoltenVK.framework"
-            cp -R "tmp_mvk/MoltenVK/MoltenVK/dynamic/MoltenVK.xcframework/ios-arm64/MoltenVK.framework" "$FW_DIR/MoltenVK.framework"
-            chmod u+w "$FW_DIR/MoltenVK.framework/MoltenVK"
-            install_name_tool -id "@rpath/MoltenVK.framework/MoltenVK" "$FW_DIR/MoltenVK.framework/MoltenVK"
-            rm -rf tmp_mvk
+          # 1. Wrap librexruntime.dylib -> Frameworks/rexruntime.framework/rexruntime
+          REXRUNTIME_DYLIB=$(find work/rexglue-sdk/out/install/ios-arm64/lib -maxdepth 2 -name "librexruntime.dylib" | head -n 1)
+          if [ -z "$REXRUNTIME_DYLIB" ]; then
+            echo "::error::librexruntime.dylib not found!"
+            exit 1
+          fi
+          wrap_dylib_as_framework "$REXRUNTIME_DYLIB" "rexruntime" "com.miao.ufc3ios.rexruntime"
+
+          # 2. Wrap librexgpu-xenos.dylib -> Frameworks/rexgpu_xenos.framework/rexgpu_xenos
+          #    AND create relative symlink UFC3.app/librexgpu-xenos.dylib -> Frameworks/rexgpu_xenos.framework/rexgpu_xenos
+          #    so rex::system::LoadGpuPlugin() finds it next to the executable while SideStore/AltStore signs the .framework!
+          REXGPU_DYLIB=$(find work/rexglue-sdk/out/install/ios-arm64/lib -maxdepth 2 -name "librexgpu-xenos.dylib" | head -n 1)
+          if [ -n "$REXGPU_DYLIB" ]; then
+            wrap_dylib_as_framework "$REXGPU_DYLIB" "rexgpu_xenos" "com.miao.ufc3ios.rexgpu-xenos"
+            ln -s "Frameworks/rexgpu_xenos.framework/rexgpu_xenos" "$APP_DIR/librexgpu-xenos.dylib"
           fi
 
-          # Fix install_names and @rpath across binary and all Frameworks/*.dylib
+          # 3. Obtain official Khronos iOS ARM64 MoltenVK.framework (device slice only, never simulator)
+          echo "Downloading official Khronos MoltenVK iOS ARM64 framework..."
+          mkdir -p tmp_mvk
+          curl -fSL "https://github.com/KhronosGroup/MoltenVK/releases/latest/download/MoltenVK-all.tar" -o tmp_mvk/MoltenVK-all.tar
+          tar -xf tmp_mvk/MoltenVK-all.tar -C tmp_mvk "MoltenVK/MoltenVK/dynamic/MoltenVK.xcframework/ios-arm64/MoltenVK.framework"
+          cp -R "tmp_mvk/MoltenVK/MoltenVK/dynamic/MoltenVK.xcframework/ios-arm64/MoltenVK.framework" "$FW_DIR/MoltenVK.framework"
+          chmod u+w "$FW_DIR/MoltenVK.framework/MoltenVK"
+          install_name_tool -id "@rpath/MoltenVK.framework/MoltenVK" "$FW_DIR/MoltenVK.framework/MoltenVK"
+          rm -rf tmp_mvk
+
+          # 4. Fix @rpath and rewrite all cross-library install names to @rpath/<Name>.framework/<Name>
           install_name_tool -add_rpath "@executable_path/Frameworks" "$APP_DIR/ufc3" 2>/dev/null || true
           install_name_tool -add_rpath "@executable_path" "$APP_DIR/ufc3" 2>/dev/null || true
 
-          for dylib in "$FW_DIR"/*.dylib; do
-            [ -f "$dylib" ] || continue
-            base=$(basename "$dylib")
-            chmod u+w "$dylib"
-            install_name_tool -id "@rpath/$base" "$dylib"
-            # Rewrite any linked references in ufc3 & sibling dylibs pointing to absolute/old paths of this dylib
-            for target in "$APP_DIR/ufc3" "$FW_DIR"/*.dylib; do
-              [ -f "$target" ] || continue
-              old_ref=$(otool -L "$target" | awk -v b="$base" '$1 ~ b {print $1}' | head -n 1 || true)
-              if [ -n "$old_ref" ] && [ "$old_ref" != "@rpath/$base" ]; then
-                install_name_tool -change "$old_ref" "@rpath/$base" "$target" || true
-              fi
+          rewrite_refs() {
+            local TARGET="$1"
+            [ -f "$TARGET" ] || return 0
+            chmod u+w "$TARGET"
+            for ref in $(otool -L "$TARGET" | tail -n +2 | awk '{print $1}'); do
+              case "$ref" in
+                *librexruntime*.dylib)
+                  install_name_tool -change "$ref" "@rpath/rexruntime.framework/rexruntime" "$TARGET"
+                  ;;
+                *librexgpu-xenos*.dylib)
+                  install_name_tool -change "$ref" "@rpath/rexgpu_xenos.framework/rexgpu_xenos" "$TARGET"
+                  ;;
+                *MoltenVK*|*libvulkan*.dylib)
+                  install_name_tool -change "$ref" "@rpath/MoltenVK.framework/MoltenVK" "$TARGET"
+                  ;;
+              esac
             done
-          done
+          }
 
+          rewrite_refs "$APP_DIR/ufc3"
+          rewrite_refs "$FW_DIR/rexruntime.framework/rexruntime"
+          rewrite_refs "$FW_DIR/rexgpu_xenos.framework/rexgpu_xenos"
+
+          # 5. Copy Info.plist, AppIcons, and optional args.txt
           cp ios_overlay/Info.plist "$APP_DIR/Info.plist"
+          for icon in ios_overlay/AppIcon*.png; do
+            [ -f "$icon" ] && cp "$icon" "$APP_DIR/"
+          done
           if [ -f "ios_overlay/args.txt" ]; then cp ios_overlay/args.txt "$APP_DIR/args.txt"; fi
 
-          echo "=== Verifying ufc3 binary & Frameworks ==="
+          # 6. Ad-hoc re-sign every framework and main binary after install_name_tool so Mach-O code signatures are valid
+          #    before SideStore/AltStore/ESign/Feather/Sideloadly re-signs with user's certificate
+          codesign --force --sign - "$FW_DIR/MoltenVK.framework"
+          codesign --force --sign - "$FW_DIR/rexruntime.framework"
+          if [ -d "$FW_DIR/rexgpu_xenos.framework" ]; then
+            codesign --force --sign - "$FW_DIR/rexgpu_xenos.framework"
+          fi
+          codesign --force --sign - "$APP_DIR/ufc3"
+
+          echo "=== Verifying UFC3.app, Frameworks & Dependencies ==="
           ls -lh "$APP_DIR" "$FW_DIR"
+          echo "--- otool -L ufc3 ---"
           otool -L "$APP_DIR/ufc3"
+          echo "--- otool -L rexruntime ---"
+          otool -L "$FW_DIR/rexruntime.framework/rexruntime"
+          echo "--- otool -L rexgpu_xenos ---"
+          otool -L "$FW_DIR/rexgpu_xenos.framework/rexgpu_xenos" || true
+          echo "--- vtool MoltenVK ---"
           vtool -show-build "$FW_DIR/MoltenVK.framework/MoltenVK" | head -n 10 || true
 
           cd dist
