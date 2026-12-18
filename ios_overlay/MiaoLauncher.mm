@@ -809,13 +809,49 @@ extern "C" void MiaoLauncherShowAndWait(const char* docs_dir_utf8, const char* l
 }
 
 // ============================================================================
-// Dedicated UIApplicationDelegate (MiaoAppDelegate)
+// Dedicated UIApplicationDelegate + UIWindowSceneDelegate (iOS 17-27 compliant)
 // Avoids duplicate Objective-C class collision on SDLUIKitDelegate when both
-// ufc3 and rexruntime.framework statically link libSDL3.a.
+// ufc3 and rexruntime.framework statically link libSDL3.a, and satisfies Apple's
+// UIScene lifecycle requirement on Xcode 26/27 + iOS 26+.
 // ============================================================================
 static int g_miao_argc = 0;
 static char** g_miao_argv = nullptr;
 static int (*g_miao_main_fn)(int, char**) = nullptr;
+
+static void MiaoStartMainOnce(void) {
+  static dispatch_once_t onceToken;
+  dispatch_once(&onceToken, ^{
+    dispatch_async(dispatch_get_main_queue(), ^{
+      if (g_miao_main_fn) {
+        int rc = g_miao_main_fn(g_miao_argc, g_miao_argv);
+        (void)rc;
+      }
+    });
+  });
+}
+
+@interface MiaoSceneDelegate : UIResponder <UIWindowSceneDelegate>
+@property (nonatomic, strong) UIWindow* window;
+@end
+
+@implementation MiaoSceneDelegate
+
+- (void)scene:(UIScene*)scene
+    willConnectToSession:(UISceneSession*)session
+                 options:(UISceneConnectionOptions*)connectionOptions {
+  (void)session;
+  (void)connectionOptions;
+  if (![scene isKindOfClass:[UIWindowScene class]]) return;
+  UIWindowScene* windowScene = (UIWindowScene*)scene;
+  self.window = [[UIWindow alloc] initWithWindowScene:windowScene];
+  UIViewController* splash = [[UIViewController alloc] init];
+  splash.view.backgroundColor = MiaoColor(0xFFF5F8, 1.0);
+  self.window.rootViewController = splash;
+  [self.window makeKeyAndVisible];
+  MiaoStartMainOnce();
+}
+
+@end
 
 @interface MiaoAppDelegate : UIResponder <UIApplicationDelegate>
 @property (nonatomic, strong) UIWindow* window;
@@ -826,34 +862,30 @@ static int (*g_miao_main_fn)(int, char**) = nullptr;
 - (BOOL)application:(UIApplication*)application didFinishLaunchingWithOptions:(NSDictionary*)launchOptions {
   (void)application;
   (void)launchOptions;
-
-  // Provide an immediate root window so iOS 17-26 completes app launch cleanly
-  self.window = [[UIWindow alloc] initWithFrame:[UIScreen mainScreen].bounds];
-  UIViewController* splash = [[UIViewController alloc] init];
-  splash.view.backgroundColor = MiaoColor(0xFFF5F8, 1.0);
-  self.window.rootViewController = splash;
-  [self.window makeKeyAndVisible];
-
-  dispatch_async(dispatch_get_main_queue(), ^{
-    if (g_miao_main_fn) {
-      int rc = g_miao_main_fn(g_miao_argc, g_miao_argv);
-      (void)rc;
-    }
-  });
   return YES;
+}
+
+- (UISceneConfiguration*)application:(UIApplication*)application
+    configurationForConnectingSceneSession:(UISceneSession*)connectingSceneSession
+                                   options:(UISceneConnectionOptions*)options {
+  (void)application;
+  (void)options;
+  UISceneConfiguration* cfg = [[UISceneConfiguration alloc] initWithName:@"Default Configuration"
+                                                            sessionRole:connectingSceneSession.role];
+  cfg.delegateClass = [MiaoSceneDelegate class];
+  return cfg;
 }
 
 @end
 
 extern "C" int MiaoRunApp(int argc, char* argv[], int (*main_fn)(int, char**)) {
   @autoreleasepool {
-    // Write an immediate boot marker to Documents/miaoufc3.log before UIKit starts
     NSArray<NSString*>* dirs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
     if (dirs.count > 0) {
       NSString* logPath = [dirs.firstObject stringByAppendingPathComponent:@"miaoufc3.log"];
       FILE* f = fopen(logPath.UTF8String, "a");
       if (f) {
-        fprintf(f, "\n[MiaoBoot] MiaoRunApp entered -> launching MiaoAppDelegate (Port by Miaomiaocutene)\n");
+        fprintf(f, "\n[MiaoBoot] MiaoRunApp entered -> launching MiaoAppDelegate/MiaoSceneDelegate (Port by Miaomiaocutene)\n");
         fflush(f);
         fclose(f);
       }
