@@ -6,7 +6,7 @@ on:
       build_mode:
         description: 'Build mode: launcher_test (35s fast diagnostic IPA) or full_game (full UFC3 IPA)'
         required: false
-        default: 'launcher_test'
+        default: 'full_game'
         type: choice
         options:
           - launcher_test
@@ -573,14 +573,11 @@ jobs:
           done
           if [ -f "ios_overlay/args.txt" ]; then cp ios_overlay/args.txt "$APP_DIR/args.txt"; fi
 
-          # 6. Ad-hoc re-sign every framework and main binary after install_name_tool so Mach-O code signatures are valid
-          #    before SideStore/AltStore/ESign/Feather/Sideloadly re-signs with user's certificate
-          codesign --force --sign - "$FW_DIR/MoltenVK.framework"
-          codesign --force --sign - "$FW_DIR/rexruntime.framework"
-          if [ -d "$FW_DIR/rexgpu_xenos.framework" ]; then
-            codesign --force --sign - "$FW_DIR/rexgpu_xenos.framework"
-          fi
-          codesign --force --sign - "$APP_DIR/ufc3"
+          # 6. Leave UFC3.app and all nested Frameworks TRULY UNSIGNED (strip any pre-existing _CodeSignature)
+          #    so SideInstaller / SideStore / AltStore / ESign / Feather signs cleanly for iOS 26 TXM
+          rm -rf "$APP_DIR/_CodeSignature"
+          rm -rf "$FW_DIR"/*.framework/_CodeSignature
+          find "$APP_DIR" -name "_CodeSignature" -type d -exec rm -rf {} + 2>/dev/null || true
 
           echo "=== Verifying UFC3.app, Frameworks & Dependencies ==="
           ls -lh "$APP_DIR" "$FW_DIR"
