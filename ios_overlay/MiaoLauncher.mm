@@ -1199,64 +1199,40 @@ static UIImage* MiaoLoadAppIcon(void) {
 @end
 
 // ============================================================================
-// C Entry Point for Launcher Modal Runloop
-// ============================================================================
-extern "C" void MiaoLauncherShowAndWait(const char* docs_dir_utf8, const char* last_error_utf8) {
-  @autoreleasepool {
-    NSString* docsDir = docs_dir_utf8 ? [NSString stringWithUTF8String:docs_dir_utf8] : NSTemporaryDirectory();
-    NSString* lastErr = (last_error_utf8 && last_error_utf8[0]) ? [NSString stringWithUTF8String:last_error_utf8] : nil;
-
-    UIWindowScene* activeScene = nil;
-    for (UIScene* scene in [UIApplication sharedApplication].connectedScenes) {
-      if ([scene isKindOfClass:[UIWindowScene class]]) {
-        activeScene = (UIWindowScene*)scene;
-        if (scene.activationState == UISceneActivationStateForegroundActive) break;
-      }
-    }
-
-    UIWindow* window = nil;
-    if (activeScene) {
-      window = [[UIWindow alloc] initWithWindowScene:activeScene];
-    } else {
-      window = [[UIWindow alloc] initWithFrame:[UIScreen mainScreen].bounds];
-    }
-    window.windowLevel = UIWindowLevelNormal + 1.0;
-
-    __block BOOL done = NO;
-    MiaoLauncherViewController* vc = [[MiaoLauncherViewController alloc] init];
-    vc.docsDir = docsDir;
-    vc.lastError = lastErr;
-    vc.onPlayTapped = ^{
-      done = YES;
-    };
-
-    window.rootViewController = vc;
-    [window makeKeyAndVisible];
-
-    while (!done) {
-      @autoreleasepool {
-        [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode
-                                 beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.02]];
-      }
-    }
-
-    window.hidden = YES;
-    window.rootViewController = nil;
-    window = nil;
-  }
-}
-
-// ============================================================================
-// Dedicated UIApplicationDelegate + UIWindowSceneDelegate (iOS 17-27 compliant)
-// IMPORTANT: Never run g_miao_main_fn inside dispatch_async(dispatch_get_main_queue())
-// because spinning a modal runloop inside a GCD main-queue block deadlocks UIKit's
-// internal main-queue dispatches (UIMenu, UIAlertController, UIDocumentPicker).
-// Using performSelector:afterDelay: schedules on NSRunLoop while keeping GCD main queue FREE!
+// C Entry Point + Pure Native UIKit UIScene Lifecycle (NO nested runloop!)
 // ============================================================================
 static int g_miao_argc = 0;
 static char** g_miao_argv = nullptr;
 static int (*g_miao_main_fn)(int, char**) = nullptr;
+static BOOL g_miao_launcher_already_shown = NO;
 static BOOL g_miao_main_started = NO;
+
+static NSString* MiaoDocumentsDir(void) {
+  NSArray<NSString*>* dirs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
+  return dirs.count > 0 ? dirs.firstObject : NSTemporaryDirectory();
+}
+
+static void MiaoLogLine(NSString* line) {
+  NSString* logPath = [MiaoDocumentsDir() stringByAppendingPathComponent:@"miaoufc3.log"];
+  FILE* f = fopen(logPath.UTF8String, "a");
+  if (f) {
+    fprintf(f, "%s\n", line.UTF8String);
+    fflush(f);
+    fclose(f);
+  }
+}
+
+extern "C" void MiaoLauncherShowAndWait(const char* docs_dir_utf8, const char* last_error_utf8) {
+  (void)docs_dir_utf8;
+  (void)last_error_utf8;
+  // In pure native UIScene mode, MiaoLauncherViewController is ALREADY presented
+  // directly as window.rootViewController before g_miao_main_fn is invoked.
+  // Returning immediately avoids any nested runloop / main-queue deadlock!
+  if (g_miao_launcher_already_shown) {
+    MiaoLogLine(@"[MiaoLauncher] Already shown via MiaoSceneDelegate -> proceeding to game.");
+    return;
+  }
+}
 
 @interface MiaoSceneDelegate : UIResponder <UIWindowSceneDelegate>
 @property (nonatomic, strong) UIWindow* window;
@@ -1264,28 +1240,45 @@ static BOOL g_miao_main_started = NO;
 
 @implementation MiaoSceneDelegate
 
-- (void)miaoStartMainOnRunLoop {
-  if (g_miao_main_started) return;
-  g_miao_main_started = YES;
-  if (g_miao_main_fn) {
-    int rc = g_miao_main_fn(g_miao_argc, g_miao_argv);
-    (void)rc;
-  }
-}
-
 - (void)scene:(UIScene*)scene
     willConnectToSession:(UISceneSession*)session
                  options:(UISceneConnectionOptions*)connectionOptions {
   (void)session;
   (void)connectionOptions;
   if (![scene isKindOfClass:[UIWindowScene class]]) return;
+
   UIWindowScene* windowScene = (UIWindowScene*)scene;
   self.window = [[UIWindow alloc] initWithWindowScene:windowScene];
-  UIViewController* splash = [[UIViewController alloc] init];
-  splash.view.backgroundColor = MiaoColor(0x280D1F, 1.0);
-  self.window.rootViewController = splash;
+
+  g_miao_launcher_already_shown = YES;
+  MiaoLauncherViewController* vc = [[MiaoLauncherViewController alloc] init];
+  vc.docsDir = MiaoDocumentsDir();
+  vc.lastError = nil;
+
+  __weak MiaoSceneDelegate* weakDelegate = self;
+  __weak MiaoLauncherViewController* weakVC = vc;
+  vc.onPlayTapped = ^{
+    if (g_miao_main_started) return;
+    g_miao_main_started = YES;
+    MiaoLogLine(@"[MiaoLauncher] Play tapped -> starting main_fn");
+
+    if (g_miao_main_fn) {
+      dispatch_async(dispatch_get_main_queue(), ^{
+        UIViewController* loading = [[UIViewController alloc] init];
+        loading.view.backgroundColor = MiaoColor(0x140712, 1.0);
+        weakDelegate.window.rootViewController = loading;
+        int rc = g_miao_main_fn(g_miao_argc, g_miao_argv);
+        (void)rc;
+        g_miao_main_started = NO;
+      });
+    } else if (weakVC) {
+      g_miao_main_started = NO;
+    }
+  };
+
+  self.window.rootViewController = vc;
   [self.window makeKeyAndVisible];
-  [self performSelector:@selector(miaoStartMainOnRunLoop) withObject:nil afterDelay:0.05];
+  MiaoLogLine(@"[MiaoLauncher] RootViewController visible (native UIKit, zero nested runloop)");
 }
 
 @end
@@ -1324,17 +1317,7 @@ static BOOL g_miao_main_started = NO;
 
 extern "C" int MiaoRunApp(int argc, char* argv[], int (*main_fn)(int, char**)) {
   @autoreleasepool {
-    NSArray<NSString*>* dirs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
-    if (dirs.count > 0) {
-      NSString* logPath = [dirs.firstObject stringByAppendingPathComponent:@"miaoufc3.log"];
-      FILE* f = fopen(logPath.UTF8String, "a");
-      if (f) {
-        fprintf(f, "\n[MiaoBoot] MiaoRunApp entered -> launching MiaoAppDelegate/MiaoSceneDelegate (Port by Miaomiaocutene)\n");
-        fflush(f);
-        fclose(f);
-      }
-    }
-
+    MiaoLogLine(@"[MiaoBoot] MiaoRunApp entered -> launching MiaoAppDelegate/MiaoSceneDelegate (Port by Miaomiaocutene)");
     g_miao_argc = argc;
     g_miao_argv = argv;
     g_miao_main_fn = main_fn;
