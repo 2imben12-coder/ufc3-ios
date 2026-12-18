@@ -1,25 +1,21 @@
 #import "MiaoLauncher.h"
+
+#import <Foundation/Foundation.h>
+#import <QuartzCore/QuartzCore.h>
 #import <UIKit/UIKit.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
-#include <atomic>
 #include <cstdio>
-#include <filesystem>
-#include <fstream>
-#include <string>
 
-static NSString* const kPrefLang       = @"miao_ufc3_lang";
-static NSString* const kPrefDark       = @"miao_ufc3_dark";
-static NSString* const kPrefResIdx     = @"miao_ufc3_res_idx";     // 0=0.75x, 1=1x, 2=1.5x, 3=2x
-static NSString* const kPrefFpsIdx     = @"miao_ufc3_fps_idx";     // 0=30, 1=60
-static NSString* const kPrefRam6GB     = @"miao_ufc3_ram_6gb";
-static NSString* const kPrefNoBloom    = @"miao_ufc3_no_bloom";
-static NSString* const kPrefNoDof      = @"miao_ufc3_no_dof";
-static NSString* const kPrefCs60       = @"miao_ufc3_cs60";
-static NSString* const kPrefUnlockAll  = @"miao_ufc3_unlock_all";
-static NSString* const kPrefModsOn     = @"miao_ufc3_mods_on";
-static NSString* const kPrefInited     = @"miao_ufc3_inited_v1";
+static NSString* const kMiaoDiscordURL = @"https://discord.com/users/893716299014873088";
+static NSString* const kMiaoCreditText = @"Port by Miaomiaocutene";
 
-static NSString* const kDiscordURL     = @"https://discord.com/users/893716299014873088";
+static NSString* const kPrefLang       = @"miao_ufc3_lang";       // @"vi" or @"en"
+static NSString* const kPrefResScale   = @"miao_ufc3_res_scale";  // 1 (720p) or 2 (1080p)
+static NSString* const kPrefFpsCap     = @"miao_ufc3_fps_cap";    // 30 or 60
+static NSString* const kPrefVsync      = @"miao_ufc3_vsync";      // BOOL
+static NSString* const kPrefRam6GB     = @"miao_ufc3_ram6gb";     // BOOL
+static NSString* const kPrefThemePink  = @"miao_ufc3_theme_pink"; // 0 = Sakura Rose, 1 = Deep Sakura
+static NSString* const kPrefModsMap    = @"miao_ufc3_mods_map";   // NSDictionary<NSString*, NSNumber*>
 
 static UIColor* MiaoColor(uint32_t hex, CGFloat alpha) {
   return [UIColor colorWithRed:((hex >> 16) & 0xFF) / 255.0
@@ -28,766 +24,1191 @@ static UIColor* MiaoColor(uint32_t hex, CGFloat alpha) {
                          alpha:alpha];
 }
 
-static void MiaoEnsureDefaultPrefs(void) {
-  NSUserDefaults* d = [NSUserDefaults standardUserDefaults];
-  if ([d boolForKey:kPrefInited]) return;
-
-  NSString* sysLang = [[NSLocale preferredLanguages] firstObject] ?: @"en";
-  BOOL isVi = [sysLang.lowercaseString hasPrefix:@"vi"];
-  [d setObject:(isVi ? @"vi" : @"en") forKey:kPrefLang];
-  [d setBool:NO forKey:kPrefDark];
-
-  // Auto-enable 6 GB RAM optimization on devices with <= 6.5 GB physical RAM (e.g., iPhone 12 Pro Max / A14)
-  unsigned long long memBytes = [NSProcessInfo processInfo].physicalMemory;
-  BOOL isLowRam = (memBytes <= (unsigned long long)(6.5 * 1024ULL * 1024ULL * 1024ULL));
-  [d setInteger:1 forKey:kPrefResIdx];   // 1x (720p)
-  [d setInteger:1 forKey:kPrefFpsIdx];   // 60 FPS
-  [d setBool:isLowRam forKey:kPrefRam6GB];
-  [d setBool:isLowRam forKey:kPrefNoBloom];
-  [d setBool:isLowRam forKey:kPrefNoDof];
-  [d setBool:NO forKey:kPrefCs60];
-  [d setBool:NO forKey:kPrefUnlockAll];
-  [d setBool:YES forKey:kPrefModsOn];
-  [d setBool:YES forKey:kPrefInited];
-  [d synchronize];
+static UIImage* MiaoLoadAppIcon(void) {
+  NSBundle* bundle = [NSBundle mainBundle];
+  NSArray<NSString*>* names = @[
+    @"AppIcon1024x1024",
+    @"AppIcon83.5x83.5@2x",
+    @"AppIcon60x60@3x",
+    @"AppIcon60x60@2x"
+  ];
+  for (NSString* name in names) {
+    NSString* path = [bundle pathForResource:name ofType:@"png"];
+    if (path.length > 0) {
+      UIImage* img = [UIImage imageWithContentsOfFile:path];
+      if (img) return img;
+    }
+  }
+  return [UIImage systemImageNamed:@"gamecontroller.fill"];
 }
 
-static void MiaoWriteArgsTxt(NSString* docsDir) {
-  NSUserDefaults* d = [NSUserDefaults standardUserDefaults];
-  NSInteger resIdx = [d integerForKey:kPrefResIdx];
-  NSInteger fpsIdx = [d integerForKey:kPrefFpsIdx];
-  BOOL ram6gb      = [d boolForKey:kPrefRam6GB];
-  BOOL noBloom     = [d boolForKey:kPrefNoBloom];
-  BOOL noDof       = [d boolForKey:kPrefNoDof];
-  BOOL cs60        = [d boolForKey:kPrefCs60];
-  BOOL unlockAll   = [d boolForKey:kPrefUnlockAll];
-  BOOL modsOn      = [d boolForKey:kPrefModsOn];
+// ============================================================================
+// MK11-style Sakura Segmented Pill Control (e.g. [720p | 1080p], [30 | 60 FPS])
+// ============================================================================
+@interface MiaoPillSegment : UIView
+@property (nonatomic, copy) NSArray<NSString*>* titles;
+@property (nonatomic, assign) NSInteger selectedIndex;
+@property (nonatomic, copy) void (^onChange)(NSInteger index);
+@property (nonatomic, strong) NSMutableArray<UIButton*>* buttons;
+@property (nonatomic, strong) UIView* activePill;
+- (instancetype)initWithTitles:(NSArray<NSString*>*)titles selectedIndex:(NSInteger)idx;
+- (void)setSelectedIndex:(NSInteger)selectedIndex animated:(BOOL)animated;
+@end
 
-  // ReXGlue integer/scale resolution flags (1x / 2x)
-  int scaleVal = 1;
-  if (resIdx >= 2) scaleVal = 2;
-  int targetFps = (fpsIdx == 0) ? 30 : 60;
+@implementation MiaoPillSegment
 
-  NSString* assetsPath = [docsDir stringByAppendingPathComponent:@"assets"];
-  NSString* userPath   = [docsDir stringByAppendingPathComponent:@"userdata"];
-  NSString* cachePath  = [userPath stringByAppendingPathComponent:@"cache"];
-  NSString* modsPath   = [docsDir stringByAppendingPathComponent:@"mods"];
-  NSString* logPath    = [docsDir stringByAppendingPathComponent:@"miaoufc3.log"];
+- (instancetype)initWithTitles:(NSArray<NSString*>*)titles selectedIndex:(NSInteger)idx {
+  self = [super initWithFrame:CGRectZero];
+  if (self) {
+    _titles = [titles copy];
+    _selectedIndex = idx;
+    _buttons = [NSMutableArray array];
 
-  NSMutableArray<NSString*>* lines = [NSMutableArray array];
-  [lines addObject:@"# Auto-generated by Miao iOS Launcher (Port by Miaomiaocutene)"];
-  [lines addObject:@"--ufc3_renderer=emulated"];
-  [lines addObject:@"--gpu=vulkan"];
-  [lines addObject:[NSString stringWithFormat:@"--game_data_root=%@", assetsPath]];
-  [lines addObject:[NSString stringWithFormat:@"--user_data_root=%@", userPath]];
-  [lines addObject:[NSString stringWithFormat:@"--cache_root=%@", cachePath]];
-  [lines addObject:[NSString stringWithFormat:@"--log_file=%@", logPath]];
-  [lines addObject:[NSString stringWithFormat:@"--draw_resolution_scale_x=%d", scaleVal]];
-  [lines addObject:[NSString stringWithFormat:@"--draw_resolution_scale_y=%d", scaleVal]];
-  [lines addObject:[NSString stringWithFormat:@"--ufc3_high_fps_hz=%d", targetFps]];
-  [lines addObject:@"--vsync=true"];
-  [lines addObject:(noBloom ? @"--ufc3_no_bloom=true" : @"--ufc3_no_bloom=false")];
-  [lines addObject:(noDof ? @"--ufc3_no_dof=true" : @"--ufc3_no_dof=false")];
-  [lines addObject:(cs60 ? @"--ufc3_cutscene_60=true" : @"--ufc3_cutscene_60=false")];
-  [lines addObject:(unlockAll ? @"--ufc3_unlock_all=true" : @"--ufc3_unlock_all=false")];
+    self.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.22];
+    self.layer.cornerRadius = 11.0;
+    self.layer.borderWidth = 0.7;
+    self.layer.borderColor = [UIColor colorWithRed:1.0 green:0.86 blue:0.93 alpha:0.28].CGColor;
+    self.clipsToBounds = YES;
 
-  if (ram6gb) {
-    [lines addObject:@"--d3d12_readback_resolve=false"];
-    [lines addObject:@"--scribble_heap=false"];
-    [lines addObject:@"--mount_cache=false"];
+    _activePill = [[UIView alloc] initWithFrame:CGRectZero];
+    _activePill.backgroundColor = MiaoColor(0xFF4D8D, 0.96);
+    _activePill.layer.cornerRadius = 9.0;
+    _activePill.layer.shadowColor = MiaoColor(0xFF4D8D, 1.0).CGColor;
+    _activePill.layer.shadowOpacity = 0.45;
+    _activePill.layer.shadowRadius = 6.0;
+    _activePill.layer.shadowOffset = CGSizeZero;
+    [self addSubview:_activePill];
+
+    UIStackView* stack = [[UIStackView alloc] init];
+    stack.axis = UILayoutConstraintAxisHorizontal;
+    stack.distribution = UIStackViewDistributionFillEqually;
+    stack.spacing = 2.0;
+    stack.translatesAutoresizingMaskIntoConstraints = NO;
+    [self addSubview:stack];
+
+    [NSLayoutConstraint activateConstraints:@[
+      [stack.topAnchor constraintEqualToAnchor:self.topAnchor constant:2.0],
+      [stack.bottomAnchor constraintEqualToAnchor:self.bottomAnchor constant:-2.0],
+      [stack.leadingAnchor constraintEqualToAnchor:self.leadingAnchor constant:2.0],
+      [stack.trailingAnchor constraintEqualToAnchor:self.trailingAnchor constant:-2.0],
+    ]];
+
+    for (NSInteger i = 0; i < (NSInteger)titles.count; i++) {
+      UIButton* btn = [UIButton buttonWithType:UIButtonTypeSystem];
+      btn.tag = i;
+      [btn setTitle:titles[i] forState:UIControlStateNormal];
+      btn.titleLabel.font = [UIFont systemFontOfSize:13.0 weight:UIFontWeightSemibold];
+      btn.titleLabel.adjustsFontSizeToFitWidth = YES;
+      btn.titleLabel.minimumScaleFactor = 0.8;
+      [btn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+      btn.contentEdgeInsets = UIEdgeInsetsMake(0, 12, 0, 12);
+      [btn addTarget:self action:@selector(handleTap:) forControlEvents:UIControlEventTouchUpInside];
+      [stack addArrangedSubview:btn];
+      [_buttons addObject:btn];
+    }
+    [self updateButtonStyles];
   }
-  if (modsOn) {
-    [lines addObject:[NSString stringWithFormat:@"--mods_root=%@", modsPath]];
-  }
-
-  NSString* content = [[lines componentsJoinedByString:@"\n"] stringByAppendingString:@"\n"];
-  NSString* argsPath = [docsDir stringByAppendingPathComponent:@"args.txt"];
-  [content writeToFile:argsPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+  return self;
 }
 
+- (void)layoutSubviews {
+  [super layoutSubviews];
+  if (self.buttons.count == 0) return;
+  NSInteger idx = MAX(0, MIN(self.selectedIndex, (NSInteger)self.buttons.count - 1));
+  CGFloat inset = 2.0;
+  CGFloat w = (self.bounds.size.width - inset * 2.0) / (CGFloat)self.buttons.count;
+  CGFloat h = self.bounds.size.height - inset * 2.0;
+  self.activePill.frame = CGRectMake(inset + w * idx, inset, w, h);
+}
+
+- (void)updateButtonStyles {
+  for (NSInteger i = 0; i < (NSInteger)self.buttons.count; i++) {
+    BOOL active = (i == self.selectedIndex);
+    [self.buttons[i] setTitleColor:active
+                                       ? [UIColor whiteColor]
+                                       : [UIColor colorWithRed:1.0 green:0.93 blue:0.96 alpha:0.78]
+                          forState:UIControlStateNormal];
+  }
+}
+
+- (void)setSelectedIndex:(NSInteger)selectedIndex animated:(BOOL)animated {
+  _selectedIndex = selectedIndex;
+  [self updateButtonStyles];
+  if (animated) {
+    [UIView animateWithDuration:0.22
+                          delay:0
+         usingSpringWithDamping:0.82
+          initialSpringVelocity:0.6
+                        options:UIViewAnimationOptionCurveEaseOut
+                     animations:^{
+                       [self setNeedsLayout];
+                       [self layoutIfNeeded];
+                     }
+                     completion:nil];
+  } else {
+    [self setNeedsLayout];
+  }
+}
+
+- (void)handleTap:(UIButton*)sender {
+  if (sender.tag == self.selectedIndex) return;
+  [self setSelectedIndex:sender.tag animated:YES];
+  if (self.onChange) self.onChange(sender.tag);
+}
+
+@end
+
+// ============================================================================
+// MK11-style Liquid Glass Row Container
+// ============================================================================
+@interface MiaoGlassRow : UIView
+@property (nonatomic, strong) UIVisualEffectView* blurView;
+@property (nonatomic, strong) UIView* tintOverlay;
+@property (nonatomic, strong) UIImageView* iconView;
+@property (nonatomic, strong) UILabel* titleLabel;
+@property (nonatomic, strong) UIButton* infoButton;
+@property (nonatomic, strong) UIView* accessoryContainer;
+@property (nonatomic, copy) void (^onInfoTapped)(void);
+@property (nonatomic, copy) void (^onRowTapped)(void);
+- (instancetype)initWithSymbol:(NSString*)symbolName
+                         title:(NSString*)title
+                      hasInfo:(BOOL)hasInfo;
+@end
+
+@implementation MiaoGlassRow
+
+- (instancetype)initWithSymbol:(NSString*)symbolName
+                         title:(NSString*)title
+                      hasInfo:(BOOL)hasInfo {
+  self = [super initWithFrame:CGRectZero];
+  if (self) {
+    self.translatesAutoresizingMaskIntoConstraints = NO;
+    self.layer.cornerRadius = 15.0;
+    self.clipsToBounds = YES;
+    self.layer.borderWidth = 0.85;
+    self.layer.borderColor = [UIColor colorWithRed:1.0 green:0.88 blue:0.94 alpha:0.38].CGColor;
+
+    UIBlurEffect* blur = [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterialDark];
+    _blurView = [[UIVisualEffectView alloc] initWithEffect:blur];
+    _blurView.translatesAutoresizingMaskIntoConstraints = NO;
+    [self addSubview:_blurView];
+
+    _tintOverlay = [[UIView alloc] init];
+    _tintOverlay.translatesAutoresizingMaskIntoConstraints = NO;
+    _tintOverlay.backgroundColor = [UIColor colorWithRed:1.0 green:0.68 blue:0.84 alpha:0.13];
+    _tintOverlay.userInteractionEnabled = NO;
+    [self addSubview:_tintOverlay];
+
+    UIImageSymbolConfiguration* cfg =
+        [UIImageSymbolConfiguration configurationWithPointSize:16.0 weight:UIImageSymbolWeightMedium];
+    _iconView = [[UIImageView alloc] initWithImage:[UIImage systemImageNamed:symbolName withConfiguration:cfg]];
+    _iconView.tintColor = [UIColor colorWithRed:1.0 green:0.90 blue:0.95 alpha:0.92];
+    _iconView.contentMode = UIViewContentModeScaleAspectFit;
+    _iconView.translatesAutoresizingMaskIntoConstraints = NO;
+
+    _titleLabel = [[UILabel alloc] init];
+    _titleLabel.text = title;
+    _titleLabel.font = [UIFont systemFontOfSize:15.0 weight:UIFontWeightMedium];
+    _titleLabel.textColor = [UIColor whiteColor];
+    _titleLabel.translatesAutoresizingMaskIntoConstraints = NO;
+
+    _accessoryContainer = [[UIView alloc] init];
+    _accessoryContainer.translatesAutoresizingMaskIntoConstraints = NO;
+
+    [self addSubview:_iconView];
+    [self addSubview:_titleLabel];
+    [self addSubview:_accessoryContainer];
+
+    NSMutableArray<NSLayoutConstraint*>* constraints = [NSMutableArray arrayWithArray:@[
+      [self.heightAnchor constraintEqualToConstant:48.0],
+      [_blurView.topAnchor constraintEqualToAnchor:self.topAnchor],
+      [_blurView.bottomAnchor constraintEqualToAnchor:self.bottomAnchor],
+      [_blurView.leadingAnchor constraintEqualToAnchor:self.leadingAnchor],
+      [_blurView.trailingAnchor constraintEqualToAnchor:self.trailingAnchor],
+
+      [_tintOverlay.topAnchor constraintEqualToAnchor:self.topAnchor],
+      [_tintOverlay.bottomAnchor constraintEqualToAnchor:self.bottomAnchor],
+      [_tintOverlay.leadingAnchor constraintEqualToAnchor:self.leadingAnchor],
+      [_tintOverlay.trailingAnchor constraintEqualToAnchor:self.trailingAnchor],
+
+      [_iconView.leadingAnchor constraintEqualToAnchor:self.leadingAnchor constant:15.0],
+      [_iconView.centerYAnchor constraintEqualToAnchor:self.centerYAnchor],
+      [_iconView.widthAnchor constraintEqualToConstant:22.0],
+      [_iconView.heightAnchor constraintEqualToConstant:22.0],
+
+      [_titleLabel.leadingAnchor constraintEqualToAnchor:_iconView.trailingAnchor constant:10.0],
+      [_titleLabel.centerYAnchor constraintEqualToAnchor:self.centerYAnchor],
+
+      [_accessoryContainer.trailingAnchor constraintEqualToAnchor:self.trailingAnchor constant:-14.0],
+      [_accessoryContainer.centerYAnchor constraintEqualToAnchor:self.centerYAnchor],
+    ]];
+
+    if (hasInfo) {
+      UIImageSymbolConfiguration* infoCfg =
+          [UIImageSymbolConfiguration configurationWithPointSize:14.0 weight:UIImageSymbolWeightRegular];
+      _infoButton = [UIButton buttonWithType:UIButtonTypeSystem];
+      [_infoButton setImage:[UIImage systemImageNamed:@"info.circle" withConfiguration:infoCfg]
+                   forState:UIControlStateNormal];
+      _infoButton.tintColor = [UIColor colorWithRed:1.0 green:0.88 blue:0.94 alpha:0.70];
+      _infoButton.translatesAutoresizingMaskIntoConstraints = NO;
+      [_infoButton addTarget:self action:@selector(handleInfoTap) forControlEvents:UIControlEventTouchUpInside];
+      [self addSubview:_infoButton];
+      [constraints addObjectsFromArray:@[
+        [_infoButton.leadingAnchor constraintEqualToAnchor:_titleLabel.trailingAnchor constant:6.0],
+        [_infoButton.centerYAnchor constraintEqualToAnchor:self.centerYAnchor],
+        [_infoButton.widthAnchor constraintEqualToConstant:24.0],
+        [_infoButton.heightAnchor constraintEqualToConstant:24.0],
+        [_accessoryContainer.leadingAnchor constraintGreaterThanOrEqualToAnchor:_infoButton.trailingAnchor constant:8.0],
+      ]];
+    } else {
+      [constraints addObject:[_accessoryContainer.leadingAnchor
+                                 constraintGreaterThanOrEqualToAnchor:_titleLabel.trailingAnchor
+                                                             constant:8.0]];
+    }
+
+    [NSLayoutConstraint activateConstraints:constraints];
+
+    UITapGestureRecognizer* tap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(handleRowTap)];
+    tap.cancelsTouchesInView = NO;
+    [self addGestureRecognizer:tap];
+  }
+  return self;
+}
+
+- (void)handleInfoTap {
+  if (self.onInfoTapped) self.onInfoTapped();
+}
+
+- (void)handleRowTap {
+  if (!self.onRowTapped) return;
+  [UIView animateWithDuration:0.10 animations:^{
+    self.tintOverlay.backgroundColor = [UIColor colorWithRed:1.0 green:0.75 blue:0.88 alpha:0.28];
+  } completion:^(BOOL finished) {
+    (void)finished;
+    [UIView animateWithDuration:0.18 animations:^{
+      self.tintOverlay.backgroundColor = [UIColor colorWithRed:1.0 green:0.68 blue:0.84 alpha:0.13];
+    }];
+  }];
+  self.onRowTapped();
+}
+
+@end
+
+// ============================================================================
+// Frosted Glass Log Viewer Sheet
+// ============================================================================
+@interface MiaoLogSheetVC : UIViewController
+@property (nonatomic, copy) NSString* logPath;
+@property (nonatomic, assign) BOOL isVI;
+@property (nonatomic, strong) UITextView* textView;
+@end
+
+@implementation MiaoLogSheetVC
+
+- (UIInterfaceOrientationMask)supportedInterfaceOrientations {
+  return UIInterfaceOrientationMaskLandscape;
+}
+
+- (BOOL)prefersStatusBarHidden {
+  return YES;
+}
+
+- (void)viewDidLoad {
+  [super viewDidLoad];
+  self.view.backgroundColor = MiaoColor(0x1C0E18, 1.0);
+
+  UILabel* title = [[UILabel alloc] init];
+  title.text = @"miaoufc3.log";
+  title.font = [UIFont systemFontOfSize:17.0 weight:UIFontWeightBold];
+  title.textColor = [UIColor whiteColor];
+  title.translatesAutoresizingMaskIntoConstraints = NO;
+
+  UIButton* copyBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+  [copyBtn setTitle:(self.isVI ? @"Sao chép" : @"Copy") forState:UIControlStateNormal];
+  copyBtn.titleLabel.font = [UIFont systemFontOfSize:14.0 weight:UIFontWeightSemibold];
+  [copyBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+  copyBtn.backgroundColor = MiaoColor(0xFF4D8D, 0.90);
+  copyBtn.layer.cornerRadius = 10.0;
+  copyBtn.contentEdgeInsets = UIEdgeInsetsMake(6, 14, 6, 14);
+  copyBtn.translatesAutoresizingMaskIntoConstraints = NO;
+  [copyBtn addTarget:self action:@selector(copyLog) forControlEvents:UIControlEventTouchUpInside];
+
+  UIButton* shareBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+  [shareBtn setTitle:(self.isVI ? @"Chia sẻ" : @"Share") forState:UIControlStateNormal];
+  shareBtn.titleLabel.font = [UIFont systemFontOfSize:14.0 weight:UIFontWeightSemibold];
+  [shareBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+  shareBtn.backgroundColor = [UIColor colorWithRed:1.0 green:0.75 blue:0.88 alpha:0.22];
+  shareBtn.layer.cornerRadius = 10.0;
+  shareBtn.contentEdgeInsets = UIEdgeInsetsMake(6, 14, 6, 14);
+  shareBtn.translatesAutoresizingMaskIntoConstraints = NO;
+  [shareBtn addTarget:self action:@selector(shareLog) forControlEvents:UIControlEventTouchUpInside];
+
+  UIButton* closeBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+  [closeBtn setTitle:(self.isVI ? @"Đóng" : @"Done") forState:UIControlStateNormal];
+  closeBtn.titleLabel.font = [UIFont systemFontOfSize:14.0 weight:UIFontWeightSemibold];
+  [closeBtn setTitleColor:MiaoColor(0xFF9BC1, 1.0) forState:UIControlStateNormal];
+  closeBtn.translatesAutoresizingMaskIntoConstraints = NO;
+  [closeBtn addTarget:self action:@selector(dismissSelf) forControlEvents:UIControlEventTouchUpInside];
+
+  self.textView = [[UITextView alloc] init];
+  self.textView.editable = NO;
+  self.textView.font = [UIFont monospacedSystemFontOfSize:12.0 weight:UIFontWeightRegular];
+  self.textView.textColor = MiaoColor(0xFFEAF2, 1.0);
+  self.textView.backgroundColor = MiaoColor(0x130910, 1.0);
+  self.textView.layer.cornerRadius = 14.0;
+  self.textView.layer.borderWidth = 0.8;
+  self.textView.layer.borderColor = [UIColor colorWithRed:1.0 green:0.72 blue:0.86 alpha:0.28].CGColor;
+  self.textView.textContainerInset = UIEdgeInsetsMake(12, 12, 12, 12);
+  self.textView.translatesAutoresizingMaskIntoConstraints = NO;
+
+  NSString* content = [NSString stringWithContentsOfFile:self.logPath encoding:NSUTF8StringEncoding error:nil];
+  self.textView.text = content.length > 0
+                           ? content
+                           : (self.isVI ? @"(Chưa có nội dung trong miaoufc3.log)" : @"(miaoufc3.log is empty)");
+
+  [self.view addSubview:title];
+  [self.view addSubview:copyBtn];
+  [self.view addSubview:shareBtn];
+  [self.view addSubview:closeBtn];
+  [self.view addSubview:self.textView];
+
+  UILayoutGuide* safe = self.view.safeAreaLayoutGuide;
+  [NSLayoutConstraint activateConstraints:@[
+    [title.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:20.0],
+    [title.topAnchor constraintEqualToAnchor:safe.topAnchor constant:16.0],
+
+    [closeBtn.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-20.0],
+    [closeBtn.centerYAnchor constraintEqualToAnchor:title.centerYAnchor],
+
+    [shareBtn.trailingAnchor constraintEqualToAnchor:closeBtn.leadingAnchor constant:-12.0],
+    [shareBtn.centerYAnchor constraintEqualToAnchor:title.centerYAnchor],
+
+    [copyBtn.trailingAnchor constraintEqualToAnchor:shareBtn.leadingAnchor constant:-8.0],
+    [copyBtn.centerYAnchor constraintEqualToAnchor:title.centerYAnchor],
+
+    [self.textView.topAnchor constraintEqualToAnchor:title.bottomAnchor constant:14.0],
+    [self.textView.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:20.0],
+    [self.textView.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-20.0],
+    [self.textView.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-16.0],
+  ]];
+}
+
+- (void)copyLog {
+  [UIPasteboard generalPasteboard].string = self.textView.text ?: @"";
+}
+
+- (void)shareLog {
+  NSURL* url = [NSURL fileURLWithPath:self.logPath];
+  NSArray* items = [[NSFileManager defaultManager] fileExistsAtPath:self.logPath]
+                       ? @[url]
+                       : @[self.textView.text ?: @""];
+  UIActivityViewController* avc = [[UIActivityViewController alloc] initWithActivityItems:items
+                                                                    applicationActivities:nil];
+  avc.popoverPresentationController.sourceView = self.view;
+  avc.popoverPresentationController.sourceRect = CGRectMake(self.view.bounds.size.width * 0.5, 44, 1, 1);
+  [self presentViewController:avc animated:YES completion:nil];
+}
+
+- (void)dismissSelf {
+  [self dismissViewControllerAnimated:YES completion:nil];
+}
+
+@end
+
+// ============================================================================
+// Main MK11-Style Sakura Pink Liquid Glass Landscape Launcher
+// ============================================================================
 @interface MiaoLauncherViewController : UIViewController <UIDocumentPickerDelegate>
 @property (nonatomic, copy) NSString* docsDir;
 @property (nonatomic, copy) NSString* lastError;
 @property (nonatomic, copy) void (^onPlayTapped)(void);
 
-@property (nonatomic, assign) NSInteger selectedTab;
-@property (nonatomic, assign) BOOL pickingMods;
+// Background layers
+@property (nonatomic, strong) UIImageView* bgImageView;
+@property (nonatomic, strong) CAGradientLayer* sakuraGradient;
 
-@property (nonatomic, strong) UIScrollView* scrollView;
-@property (nonatomic, strong) UIView* containerView;
-@property (nonatomic, strong) UIStackView* rootStack;
-@property (nonatomic, strong) UIStackView* contentStack;
-@property (nonatomic, strong) UISegmentedControl* tabControl;
-@property (nonatomic, strong) UIButton* langBtn;
-@property (nonatomic, strong) UIButton* themeBtn;
+// Left hero column
 @property (nonatomic, strong) UILabel* titleLabel;
-@property (nonatomic, strong) UILabel* creditLabel;
-@property (nonatomic, strong) UIButton* discordBtn;
-@property (nonatomic, strong) UITextView* logTextView;
-@property (nonatomic, strong) UIButton* shareLogBtn;
+@property (nonatomic, strong) UILabel* subtitleLabel;
+@property (nonatomic, strong) UIButton* playButton;
+@property (nonatomic, strong) CAGradientLayer* playGradient;
+@property (nonatomic, strong) UIButton* statusBadge;
+
+// Right settings column
+@property (nonatomic, strong) UIScrollView* rightScroll;
+@property (nonatomic, strong) UIStackView* rowsStack;
+
+// Dynamic labels & controls for live EN/VI refresh
+@property (nonatomic, strong) MiaoGlassRow* rowRes;
+@property (nonatomic, strong) MiaoGlassRow* rowFps;
+@property (nonatomic, strong) MiaoGlassRow* rowLang;
+@property (nonatomic, strong) MiaoGlassRow* rowTheme;
+@property (nonatomic, strong) MiaoGlassRow* rowRam;
+@property (nonatomic, strong) MiaoGlassRow* rowVsync;
+@property (nonatomic, strong) MiaoGlassRow* rowAssets;
+@property (nonatomic, strong) MiaoGlassRow* rowMods;
+@property (nonatomic, strong) MiaoGlassRow* rowLog;
+@property (nonatomic, strong) MiaoGlassRow* rowDiscord;
+
+@property (nonatomic, strong) MiaoPillSegment* segRes;
+@property (nonatomic, strong) MiaoPillSegment* segFps;
+@property (nonatomic, strong) MiaoPillSegment* segTheme;
+@property (nonatomic, strong) UIButton* langMenuButton;
+@property (nonatomic, strong) UISwitch* ramSwitch;
+@property (nonatomic, strong) UISwitch* vsyncSwitch;
+@property (nonatomic, strong) UILabel* assetsValueLabel;
+@property (nonatomic, strong) UILabel* modsValueLabel;
+@property (nonatomic, strong) UILabel* logValueLabel;
+@property (nonatomic, strong) UILabel* discordValueLabel;
+
+@property (nonatomic, assign) BOOL pickingModFolder;
 @end
 
 @implementation MiaoLauncherViewController
 
+- (UIInterfaceOrientationMask)supportedInterfaceOrientations {
+  return UIInterfaceOrientationMaskLandscape;
+}
+
+- (BOOL)prefersStatusBarHidden {
+  return YES;
+}
+
+- (BOOL)prefersHomeIndicatorAutoHidden {
+  return YES;
+}
+
 - (BOOL)isVI {
   NSString* lang = [[NSUserDefaults standardUserDefaults] stringForKey:kPrefLang];
+  if (!lang) return YES; // Default Vietnamese
   return [lang isEqualToString:@"vi"];
 }
 
-- (BOOL)isDark {
-  return [[NSUserDefaults standardUserDefaults] boolForKey:kPrefDark];
-}
-
-- (NSString*)L:(NSString*)vi en:(NSString*)en {
+- (NSString*)T:(NSString*)vi en:(NSString*)en {
   return [self isVI] ? vi : en;
 }
 
-- (UIColor*)bgColor       { return [self isDark] ? MiaoColor(0x141016, 1.0) : MiaoColor(0xFFF5F8, 1.0); }
-- (UIColor*)cardColor     { return [self isDark] ? MiaoColor(0x211926, 1.0) : MiaoColor(0xFFFFFF, 1.0); }
-- (UIColor*)cardBorder    { return [self isDark] ? MiaoColor(0x3D2C45, 1.0) : MiaoColor(0xF8D4E2, 1.0); }
-- (UIColor*)accentColor   { return [self isDark] ? MiaoColor(0xFF7EB3, 1.0) : MiaoColor(0xFF5C93, 1.0); }
-- (UIColor*)textPrimary   { return [self isDark] ? MiaoColor(0xFFF3F8, 1.0) : MiaoColor(0x2B1822, 1.0); }
-- (UIColor*)textSecondary { return [self isDark] ? MiaoColor(0xC7B2C0, 1.0) : MiaoColor(0x7A5668, 1.0); }
+- (void)ensureDefaults {
+  NSUserDefaults* d = [NSUserDefaults standardUserDefaults];
+  if (![d objectForKey:kPrefLang])      [d setObject:@"vi" forKey:kPrefLang];
+  if (![d objectForKey:kPrefResScale])  [d setInteger:1 forKey:kPrefResScale];
+  if (![d objectForKey:kPrefFpsCap])    [d setInteger:60 forKey:kPrefFpsCap];
+  if (![d objectForKey:kPrefVsync])     [d setBool:YES forKey:kPrefVsync];
+  if (![d objectForKey:kPrefRam6GB])    [d setBool:YES forKey:kPrefRam6GB];
+  if (![d objectForKey:kPrefThemePink]) [d setInteger:0 forKey:kPrefThemePink];
+
+  NSFileManager* fm = [NSFileManager defaultManager];
+  [fm createDirectoryAtPath:[self.docsDir stringByAppendingPathComponent:@"assets"]
+      withIntermediateDirectories:YES attributes:nil error:nil];
+  [fm createDirectoryAtPath:[self.docsDir stringByAppendingPathComponent:@"mods"]
+      withIntermediateDirectories:YES attributes:nil error:nil];
+}
+
+- (BOOL)hasValidAssets {
+  NSString* xexPath = [[self.docsDir stringByAppendingPathComponent:@"assets"]
+      stringByAppendingPathComponent:@"default.xex"];
+  return [[NSFileManager defaultManager] fileExistsAtPath:xexPath];
+}
+
+- (NSArray<NSString*>*)listModFolders {
+  NSString* modsDir = [self.docsDir stringByAppendingPathComponent:@"mods"];
+  NSArray<NSString*>* items = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:modsDir error:nil];
+  NSMutableArray<NSString*>* result = [NSMutableArray array];
+  for (NSString* name in items) {
+    if ([name hasPrefix:@"."]) continue;
+    [result addObject:name];
+  }
+  [result sortUsingSelector:@selector(localizedCaseInsensitiveCompare:)];
+  return result;
+}
+
+- (NSInteger)enabledModsCount {
+  NSDictionary* map = [[NSUserDefaults standardUserDefaults] dictionaryForKey:kPrefModsMap] ?: @{};
+  NSInteger count = 0;
+  for (NSString* mod in [self listModFolders]) {
+    if ([map[mod] boolValue]) count++;
+  }
+  return count;
+}
 
 - (void)viewDidLoad {
   [super viewDidLoad];
-  MiaoEnsureDefaultPrefs();
-  MiaoWriteArgsTxt(self.docsDir);
+  [self ensureDefaults];
+  [self buildBackground];
+  [self buildSplitLayout];
+  [self applyThemeColors];
+  [self refreshLocalizedTexts];
+}
 
-  self.scrollView = [[UIScrollView alloc] init];
-  self.scrollView.translatesAutoresizingMaskIntoConstraints = NO;
-  self.scrollView.alwaysBounceVertical = YES;
-  [self.view addSubview:self.scrollView];
+- (void)viewDidLayoutSubviews {
+  [super viewDidLayoutSubviews];
+  self.sakuraGradient.frame = self.view.bounds;
+  self.playGradient.frame = self.playButton.bounds;
+}
 
-  self.containerView = [[UIView alloc] init];
-  self.containerView.translatesAutoresizingMaskIntoConstraints = NO;
-  [self.scrollView addSubview:self.containerView];
+- (void)buildBackground {
+  self.view.backgroundColor = MiaoColor(0x280D1F, 1.0);
 
-  self.rootStack = [[UIStackView alloc] init];
-  self.rootStack.axis = UILayoutConstraintAxisVertical;
-  self.rootStack.spacing = 14;
-  self.rootStack.translatesAutoresizingMaskIntoConstraints = NO;
-  [self.containerView addSubview:self.rootStack];
+  self.bgImageView = [[UIImageView alloc] initWithImage:MiaoLoadAppIcon()];
+  self.bgImageView.contentMode = UIViewContentModeScaleAspectFill;
+  self.bgImageView.clipsToBounds = YES;
+  self.bgImageView.translatesAutoresizingMaskIntoConstraints = NO;
+  [self.view addSubview:self.bgImageView];
 
+  // Soft frosted blur over the artwork (MK11 blurred backdrop aesthetic)
+  UIBlurEffect* bgBlur = [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemThinMaterialDark];
+  UIVisualEffectView* blurView = [[UIVisualEffectView alloc] initWithEffect:bgBlur];
+  blurView.translatesAutoresizingMaskIntoConstraints = NO;
+  [self.view addSubview:blurView];
+
+  // Sakura pink atmospheric gradient overlay
+  UIView* gradHost = [[UIView alloc] init];
+  gradHost.translatesAutoresizingMaskIntoConstraints = NO;
+  gradHost.userInteractionEnabled = NO;
+  [self.view addSubview:gradHost];
+
+  self.sakuraGradient = [CAGradientLayer layer];
+  self.sakuraGradient.startPoint = CGPointMake(0.0, 0.0);
+  self.sakuraGradient.endPoint = CGPointMake(1.0, 1.0);
+  [gradHost.layer addSublayer:self.sakuraGradient];
+
+  [NSLayoutConstraint activateConstraints:@[
+    [self.bgImageView.topAnchor constraintEqualToAnchor:self.view.topAnchor constant:-24.0],
+    [self.bgImageView.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor constant:24.0],
+    [self.bgImageView.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:-24.0],
+    [self.bgImageView.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:24.0],
+
+    [blurView.topAnchor constraintEqualToAnchor:self.view.topAnchor],
+    [blurView.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
+    [blurView.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
+    [blurView.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
+
+    [gradHost.topAnchor constraintEqualToAnchor:self.view.topAnchor],
+    [gradHost.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
+    [gradHost.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
+    [gradHost.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
+  ]];
+}
+
+- (void)applyThemeColors {
+  NSInteger theme = [[NSUserDefaults standardUserDefaults] integerForKey:kPrefThemePink];
+  if (theme == 0) {
+    // Sakura Pink Blush (bright rose-pink atmospheric glow)
+    self.sakuraGradient.colors = @[
+      (id)MiaoColor(0xFF7EB3, 0.56).CGColor,
+      (id)MiaoColor(0xD84888, 0.44).CGColor,
+      (id)MiaoColor(0x3D122C, 0.68).CGColor,
+    ];
+    self.sakuraGradient.locations = @[@0.0, @0.48, @1.0];
+  } else {
+    // Deep Sakura Night (moody dark plum-pink glass)
+    self.sakuraGradient.colors = @[
+      (id)MiaoColor(0x7A1E4E, 0.58).CGColor,
+      (id)MiaoColor(0x381028, 0.68).CGColor,
+      (id)MiaoColor(0x140712, 0.82).CGColor,
+    ];
+    self.sakuraGradient.locations = @[@0.0, @0.50, @1.0];
+  }
+}
+
+- (void)buildSplitLayout {
   UILayoutGuide* safe = self.view.safeAreaLayoutGuide;
-  NSLayoutConstraint* widthEqual = [self.containerView.widthAnchor constraintEqualToAnchor:self.scrollView.frameLayoutGuide.widthAnchor];
-  widthEqual.priority = UILayoutPriorityDefaultHigh;
+
+  // ===================== LEFT HERO COLUMN (MK11 Style) =====================
+  UIView* leftContainer = [[UIView alloc] init];
+  leftContainer.translatesAutoresizingMaskIntoConstraints = NO;
+  [self.view addSubview:leftContainer];
+
+  UIStackView* heroStack = [[UIStackView alloc] init];
+  heroStack.axis = UILayoutConstraintAxisVertical;
+  heroStack.alignment = UIStackViewAlignmentCenter;
+  heroStack.spacing = 10.0;
+  heroStack.translatesAutoresizingMaskIntoConstraints = NO;
+  [leftContainer addSubview:heroStack];
+
+  // App Icon with soft pink shadow & specular rim
+  UIView* iconShadowWrap = [[UIView alloc] init];
+  iconShadowWrap.translatesAutoresizingMaskIntoConstraints = NO;
+  iconShadowWrap.layer.shadowColor = MiaoColor(0x280618, 1.0).CGColor;
+  iconShadowWrap.layer.shadowOpacity = 0.52;
+  iconShadowWrap.layer.shadowRadius = 18.0;
+  iconShadowWrap.layer.shadowOffset = CGSizeMake(0, 8);
+
+  UIImageView* iconView = [[UIImageView alloc] initWithImage:MiaoLoadAppIcon()];
+  iconView.contentMode = UIViewContentModeScaleAspectFill;
+  iconView.layer.cornerRadius = 24.0;
+  iconView.clipsToBounds = YES;
+  iconView.layer.borderWidth = 1.2;
+  iconView.layer.borderColor = [UIColor colorWithRed:1.0 green:0.90 blue:0.95 alpha:0.55].CGColor;
+  iconView.translatesAutoresizingMaskIntoConstraints = NO;
+  [iconShadowWrap addSubview:iconView];
 
   [NSLayoutConstraint activateConstraints:@[
-    [self.scrollView.topAnchor constraintEqualToAnchor:safe.topAnchor],
-    [self.scrollView.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor],
-    [self.scrollView.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor],
-    [self.scrollView.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor],
-
-    [self.containerView.topAnchor constraintEqualToAnchor:self.scrollView.contentLayoutGuide.topAnchor],
-    [self.containerView.bottomAnchor constraintEqualToAnchor:self.scrollView.contentLayoutGuide.bottomAnchor],
-    [self.containerView.centerXAnchor constraintEqualToAnchor:self.scrollView.frameLayoutGuide.centerXAnchor],
-    [self.containerView.widthAnchor constraintLessThanOrEqualToConstant:740.0],
-    widthEqual,
-
-    [self.rootStack.topAnchor constraintEqualToAnchor:self.containerView.topAnchor constant:16],
-    [self.rootStack.bottomAnchor constraintEqualToAnchor:self.containerView.bottomAnchor constant:-24],
-    [self.rootStack.leadingAnchor constraintEqualToAnchor:self.containerView.leadingAnchor constant:16],
-    [self.rootStack.trailingAnchor constraintEqualToAnchor:self.containerView.trailingAnchor constant:-16],
+    [iconShadowWrap.widthAnchor constraintEqualToConstant:104.0],
+    [iconShadowWrap.heightAnchor constraintEqualToConstant:104.0],
+    [iconView.topAnchor constraintEqualToAnchor:iconShadowWrap.topAnchor],
+    [iconView.bottomAnchor constraintEqualToAnchor:iconShadowWrap.bottomAnchor],
+    [iconView.leadingAnchor constraintEqualToAnchor:iconShadowWrap.leadingAnchor],
+    [iconView.trailingAnchor constraintEqualToAnchor:iconShadowWrap.trailingAnchor],
   ]];
-
-  [self buildHeaderAndTabs];
-  [self applyThemeAndRebuildContent];
-}
-
-- (UIView*)makeCardWithStack:(UIStackView**)outStack {
-  UIView* card = [[UIView alloc] init];
-  card.backgroundColor = [self cardColor];
-  card.layer.cornerRadius = 18;
-  card.layer.borderWidth = 1.0;
-  card.layer.borderColor = [self cardBorder].CGColor;
-  card.translatesAutoresizingMaskIntoConstraints = NO;
-
-  UIStackView* st = [[UIStackView alloc] init];
-  st.axis = UILayoutConstraintAxisVertical;
-  st.spacing = 10;
-  st.translatesAutoresizingMaskIntoConstraints = NO;
-  [card addSubview:st];
-
-  [NSLayoutConstraint activateConstraints:@[
-    [st.topAnchor constraintEqualToAnchor:card.topAnchor constant:14],
-    [st.bottomAnchor constraintEqualToAnchor:card.bottomAnchor constant:-14],
-    [st.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:16],
-    [st.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-16],
-  ]];
-  if (outStack) *outStack = st;
-  return card;
-}
-
-- (UIButton*)makePillButton:(NSString*)title bg:(UIColor*)bg fg:(UIColor*)fg action:(SEL)sel {
-  UIButton* btn = [UIButton buttonWithType:UIButtonTypeSystem];
-  [btn setTitle:title forState:UIControlStateNormal];
-  [btn setTitleColor:fg forState:UIControlStateNormal];
-  btn.titleLabel.font = [UIFont systemFontOfSize:14 weight:UIFontWeightSemibold];
-  btn.backgroundColor = bg;
-  btn.layer.cornerRadius = 12;
-  btn.contentEdgeInsets = UIEdgeInsetsMake(9, 14, 9, 14);
-  [btn addTarget:self action:sel forControlEvents:UIControlEventTouchUpInside];
-  return btn;
-}
-
-- (void)buildHeaderAndTabs {
-  // Header card
-  UIStackView* headerCardStack = nil;
-  UIView* headerCard = [self makeCardWithStack:&headerCardStack];
-  headerCard.tag = 9001;
-
-  UIStackView* topRow = [[UIStackView alloc] init];
-  topRow.axis = UILayoutConstraintAxisHorizontal;
-  topRow.alignment = UIStackViewAlignmentCenter;
-  topRow.spacing = 8;
-
-  UIStackView* titleCol = [[UIStackView alloc] init];
-  titleCol.axis = UILayoutConstraintAxisVertical;
-  titleCol.spacing = 2;
 
   self.titleLabel = [[UILabel alloc] init];
   self.titleLabel.text = @"UFC Undisputed 3";
-  self.titleLabel.font = [UIFont systemFontOfSize:22 weight:UIFontWeightHeavy];
+  self.titleLabel.font = [UIFont systemFontOfSize:24.0 weight:UIFontWeightBold];
+  self.titleLabel.textColor = [UIColor whiteColor];
+  self.titleLabel.textAlignment = NSTextAlignmentCenter;
+  self.titleLabel.adjustsFontSizeToFitWidth = YES;
+  self.titleLabel.minimumScaleFactor = 0.72;
+  self.titleLabel.layer.shadowColor = [UIColor blackColor].CGColor;
+  self.titleLabel.layer.shadowOpacity = 0.35;
+  self.titleLabel.layer.shadowRadius = 6.0;
+  self.titleLabel.layer.shadowOffset = CGSizeMake(0, 2);
 
-  self.creditLabel = [[UILabel alloc] init];
-  self.creditLabel.text = @"Port by Miaomiaocutene";
-  self.creditLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
+  self.subtitleLabel = [[UILabel alloc] init];
+  self.subtitleLabel.text = kMiaoCreditText;
+  self.subtitleLabel.font = [UIFont systemFontOfSize:13.0 weight:UIFontWeightMedium];
+  self.subtitleLabel.textColor = [UIColor colorWithRed:1.0 green:0.91 blue:0.95 alpha:0.90];
+  self.subtitleLabel.textAlignment = NSTextAlignmentCenter;
 
-  [titleCol addArrangedSubview:self.titleLabel];
-  [titleCol addArrangedSubview:self.creditLabel];
+  // Big MK11-style Sakura Pink Pill Play Button
+  self.playButton = [UIButton buttonWithType:UIButtonTypeCustom];
+  self.playButton.translatesAutoresizingMaskIntoConstraints = NO;
+  self.playButton.layer.cornerRadius = 24.0;
+  self.playButton.clipsToBounds = YES;
+  self.playButton.titleLabel.font = [UIFont systemFontOfSize:17.0 weight:UIFontWeightBold];
+  [self.playButton setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
 
-  self.langBtn = [self makePillButton:@"VI / EN" bg:[UIColor clearColor] fg:[UIColor whiteColor] action:@selector(toggleLanguage)];
-  self.themeBtn = [self makePillButton:@"🌙" bg:[UIColor clearColor] fg:[UIColor whiteColor] action:@selector(toggleTheme)];
-  self.discordBtn = [self makePillButton:@"Discord" bg:MiaoColor(0x5865F2, 1.0) fg:[UIColor whiteColor] action:@selector(openDiscord)];
+  self.playGradient = [CAGradientLayer layer];
+  self.playGradient.colors = @[
+    (id)MiaoColor(0xFF3E84, 1.0).CGColor,
+    (id)MiaoColor(0xFF74AD, 1.0).CGColor,
+  ];
+  self.playGradient.startPoint = CGPointMake(0.0, 0.5);
+  self.playGradient.endPoint = CGPointMake(1.0, 0.5);
+  [self.playButton.layer insertSublayer:self.playGradient atIndex:0];
 
-  [topRow addArrangedSubview:titleCol];
-  [topRow addArrangedSubview:self.discordBtn];
-  [topRow addArrangedSubview:self.langBtn];
-  [topRow addArrangedSubview:self.themeBtn];
+  UIView* playShadowWrap = [[UIView alloc] init];
+  playShadowWrap.translatesAutoresizingMaskIntoConstraints = NO;
+  playShadowWrap.layer.shadowColor = MiaoColor(0xFF3E84, 1.0).CGColor;
+  playShadowWrap.layer.shadowOpacity = 0.55;
+  playShadowWrap.layer.shadowRadius = 14.0;
+  playShadowWrap.layer.shadowOffset = CGSizeMake(0, 6);
+  [playShadowWrap addSubview:self.playButton];
 
-  [headerCardStack addArrangedSubview:topRow];
-  [self.rootStack addArrangedSubview:headerCard];
+  [self.playButton addTarget:self action:@selector(playDown) forControlEvents:UIControlEventTouchDown];
+  [self.playButton addTarget:self action:@selector(playUp) forControlEvents:UIControlEventTouchUpOutside | UIControlEventTouchCancel];
+  [self.playButton addTarget:self action:@selector(handlePlayTapped) forControlEvents:UIControlEventTouchUpInside];
 
-  self.tabControl = [[UISegmentedControl alloc] initWithItems:@[@"Play", @"Graphics", @"Mods", @"Log"]];
-  self.tabControl.selectedSegmentIndex = 0;
-  [self.tabControl addTarget:self action:@selector(tabChanged:) forControlEvents:UIControlEventValueChanged];
-  [self.rootStack addArrangedSubview:self.tabControl];
+  [NSLayoutConstraint activateConstraints:@[
+    [playShadowWrap.widthAnchor constraintEqualToConstant:206.0],
+    [playShadowWrap.heightAnchor constraintEqualToConstant:48.0],
+    [self.playButton.topAnchor constraintEqualToAnchor:playShadowWrap.topAnchor],
+    [self.playButton.bottomAnchor constraintEqualToAnchor:playShadowWrap.bottomAnchor],
+    [self.playButton.leadingAnchor constraintEqualToAnchor:playShadowWrap.leadingAnchor],
+    [self.playButton.trailingAnchor constraintEqualToAnchor:playShadowWrap.trailingAnchor],
+  ]];
 
-  self.contentStack = [[UIStackView alloc] init];
-  self.contentStack.axis = UILayoutConstraintAxisVertical;
-  self.contentStack.spacing = 12;
-  [self.rootStack addArrangedSubview:self.contentStack];
+  // Compact translucent status badge below Play
+  self.statusBadge = [UIButton buttonWithType:UIButtonTypeSystem];
+  self.statusBadge.titleLabel.font = [UIFont systemFontOfSize:12.0 weight:UIFontWeightSemibold];
+  self.statusBadge.titleLabel.adjustsFontSizeToFitWidth = YES;
+  self.statusBadge.contentEdgeInsets = UIEdgeInsetsMake(5, 12, 5, 12);
+  self.statusBadge.layer.cornerRadius = 12.0;
+  self.statusBadge.layer.borderWidth = 0.7;
+  self.statusBadge.layer.borderColor = [UIColor colorWithRed:1.0 green:0.88 blue:0.94 alpha:0.35].CGColor;
+  self.statusBadge.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.26];
+  [self.statusBadge addTarget:self action:@selector(handleStatusBadgeTap) forControlEvents:UIControlEventTouchUpInside];
+
+  [heroStack addArrangedSubview:iconShadowWrap];
+  [heroStack setCustomSpacing:12.0 afterView:iconShadowWrap];
+  [heroStack addArrangedSubview:self.titleLabel];
+  [heroStack setCustomSpacing:3.0 afterView:self.titleLabel];
+  [heroStack addArrangedSubview:self.subtitleLabel];
+  [heroStack setCustomSpacing:16.0 afterView:self.subtitleLabel];
+  [heroStack addArrangedSubview:playShadowWrap];
+  [heroStack setCustomSpacing:10.0 afterView:playShadowWrap];
+  [heroStack addArrangedSubview:self.statusBadge];
+
+  [NSLayoutConstraint activateConstraints:@[
+    [heroStack.centerXAnchor constraintEqualToAnchor:leftContainer.centerXAnchor],
+    [heroStack.centerYAnchor constraintEqualToAnchor:leftContainer.centerYAnchor],
+    [heroStack.leadingAnchor constraintGreaterThanOrEqualToAnchor:leftContainer.leadingAnchor constant:8.0],
+    [heroStack.trailingAnchor constraintLessThanOrEqualToAnchor:leftContainer.trailingAnchor constant:-8.0],
+  ]];
+
+  // ===================== RIGHT LIQUID GLASS SETTINGS COLUMN =====================
+  self.rightScroll = [[UIScrollView alloc] init];
+  self.rightScroll.translatesAutoresizingMaskIntoConstraints = NO;
+  self.rightScroll.showsVerticalScrollIndicator = NO;
+  self.rightScroll.alwaysBounceVertical = YES;
+  self.rightScroll.contentInset = UIEdgeInsetsMake(16.0, 0.0, 20.0, 0.0);
+  [self.view addSubview:self.rightScroll];
+
+  self.rowsStack = [[UIStackView alloc] init];
+  self.rowsStack.axis = UILayoutConstraintAxisVertical;
+  self.rowsStack.spacing = 9.0;
+  self.rowsStack.translatesAutoresizingMaskIntoConstraints = NO;
+  [self.rightScroll addSubview:self.rowsStack];
+
+  [NSLayoutConstraint activateConstraints:@[
+    [leftContainer.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:12.0],
+    [leftContainer.topAnchor constraintEqualToAnchor:safe.topAnchor constant:8.0],
+    [leftContainer.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-8.0],
+    [leftContainer.widthAnchor constraintEqualToAnchor:safe.widthAnchor multiplier:0.36],
+
+    [self.rightScroll.leadingAnchor constraintEqualToAnchor:leftContainer.trailingAnchor constant:14.0],
+    [self.rightScroll.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-16.0],
+    [self.rightScroll.topAnchor constraintEqualToAnchor:self.view.topAnchor],
+    [self.rightScroll.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
+
+    [self.rowsStack.topAnchor constraintEqualToAnchor:self.rightScroll.contentLayoutGuide.topAnchor],
+    [self.rowsStack.bottomAnchor constraintEqualToAnchor:self.rightScroll.contentLayoutGuide.bottomAnchor],
+    [self.rowsStack.leadingAnchor constraintEqualToAnchor:self.rightScroll.contentLayoutGuide.leadingAnchor],
+    [self.rowsStack.trailingAnchor constraintEqualToAnchor:self.rightScroll.contentLayoutGuide.trailingAnchor],
+    [self.rowsStack.widthAnchor constraintEqualToAnchor:self.rightScroll.frameLayoutGuide.widthAnchor],
+  ]];
+
+  [self buildSettingsRows];
 }
 
-- (void)applyThemeAndRebuildContent {
-  self.view.backgroundColor = [self bgColor];
-  UIView* headerCard = [self.rootStack viewWithTag:9001];
-  headerCard.backgroundColor = [self cardColor];
-  headerCard.layer.borderColor = [self cardBorder].CGColor;
-
-  self.titleLabel.textColor = [self textPrimary];
-  self.creditLabel.textColor = [self accentColor];
-
-  [self.langBtn setTitle:([self isVI] ? @"🇻🇳 VI" : @"🇬🇧 EN") forState:UIControlStateNormal];
-  self.langBtn.backgroundColor = [self accentColor];
-  [self.langBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-
-  [self.themeBtn setTitle:([self isDark] ? @"☀️" : @"🌙") forState:UIControlStateNormal];
-  self.themeBtn.backgroundColor = [self isDark] ? MiaoColor(0x382A42, 1.0) : MiaoColor(0xFCE2EC, 1.0);
-  [self.themeBtn setTitleColor:[self textPrimary] forState:UIControlStateNormal];
-
-  [self.tabControl setTitle:[self L:@"Chơi" en:@"Play"] forSegmentAtIndex:0];
-  [self.tabControl setTitle:[self L:@"Đồ hoạ" en:@"Graphics"] forSegmentAtIndex:1];
-  [self.tabControl setTitle:[self L:@"Mods" en:@"Mods"] forSegmentAtIndex:2];
-  [self.tabControl setTitle:@"Log" forSegmentAtIndex:3];
-  self.tabControl.selectedSegmentTintColor = [self accentColor];
-  [self.tabControl setTitleTextAttributes:@{NSForegroundColorAttributeName: [UIColor whiteColor]}
-                                 forState:UIControlStateSelected];
-  [self.tabControl setTitleTextAttributes:@{NSForegroundColorAttributeName: [self textPrimary]}
-                                 forState:UIControlStateNormal];
-
-  for (UIView* v in [self.contentStack.arrangedSubviews copy]) {
-    [self.contentStack removeArrangedSubview:v];
-    [v removeFromSuperview];
-  }
-
-  switch (self.selectedTab) {
-    case 0: [self buildPlayTab]; break;
-    case 1: [self buildGraphicsTab]; break;
-    case 2: [self buildModsTab]; break;
-    case 3: [self buildLogTab]; break;
-    default: [self buildPlayTab]; break;
-  }
-}
-
-- (void)buildPlayTab {
-  NSString* xexPath = [[self.docsDir stringByAppendingPathComponent:@"assets"] stringByAppendingPathComponent:@"default.xex"];
-  BOOL hasXex = [[NSFileManager defaultManager] fileExistsAtPath:xexPath];
-
-  // Last error banner if game returned non-zero
-  if (self.lastError.length > 0) {
-    UIStackView* errStack = nil;
-    UIView* errCard = [self makeCardWithStack:&errStack];
-    errCard.backgroundColor = [self isDark] ? MiaoColor(0x3B1822, 1.0) : MiaoColor(0xFFE9EE, 1.0);
-    errCard.layer.borderColor = MiaoColor(0xE53960, 0.7).CGColor;
-
-    UILabel* errTitle = [[UILabel alloc] init];
-    errTitle.text = [self L:@"⚠️ Lần khởi chạy trước bị dừng" en:@"⚠️ Previous launch stopped"];
-    errTitle.font = [UIFont systemFontOfSize:15 weight:UIFontWeightBold];
-    errTitle.textColor = MiaoColor(0xE53960, 1.0);
-
-    UILabel* errBody = [[UILabel alloc] init];
-    errBody.text = self.lastError;
-    errBody.font = [UIFont systemFontOfSize:13];
-    errBody.textColor = [self textPrimary];
-    errBody.numberOfLines = 0;
-
-    UIButton* viewLogBtn = [self makePillButton:[self L:@"Xem miaoufc3.log" en:@"Open miaoufc3.log"]
-                                             bg:MiaoColor(0xE53960, 1.0)
-                                             fg:[UIColor whiteColor]
-                                         action:@selector(jumpToLogTab)];
-    [errStack addArrangedSubview:errTitle];
-    [errStack addArrangedSubview:errBody];
-    [errStack addArrangedSubview:viewLogBtn];
-    [self.contentStack addArrangedSubview:errCard];
-  }
-
-  // Game Data Status Card
-  UIStackView* st = nil;
-  UIView* statusCard = [self makeCardWithStack:&st];
-
-  UILabel* statusTitle = [[UILabel alloc] init];
-  statusTitle.font = [UIFont systemFontOfSize:16 weight:UIFontWeightBold];
-  statusTitle.textColor = hasXex ? MiaoColor(0x22A861, 1.0) : MiaoColor(0xE07A18, 1.0);
-  statusTitle.text = hasXex
-      ? [self L:@"✅ Đã tìm thấy dữ liệu game (default.xex)" en:@"✅ Game data ready (default.xex found)"]
-      : [self L:@"📂 Chưa có dữ liệu game trong assets/" en:@"📂 Missing game data in assets/"];
-
-  UILabel* statusDesc = [[UILabel alloc] init];
-  statusDesc.font = [UIFont systemFontOfSize:13];
-  statusDesc.textColor = [self textSecondary];
-  statusDesc.numberOfLines = 0;
-  unsigned long long memGB = ([NSProcessInfo processInfo].physicalMemory + (512ULL * 1024ULL * 1024ULL)) / (1024ULL * 1024ULL * 1024ULL);
-  statusDesc.text = hasXex
-      ? [NSString stringWithFormat:[self L:@"Thiết bị: ~%llu GB RAM • Log lưu tự động tại Tệp → UFC Undisputed 3 → miaoufc3.log"
-                                        en:@"Device: ~%llu GB RAM • Logs saved to Files → UFC Undisputed 3 → miaoufc3.log"], memGB]
-      : [self L:@"Mở app Tệp (Files) → Trên iPhone/iPad của tôi → UFC Undisputed 3 → assets và chép toàn bộ file game đã giải nén từ ISO (gồm default.xex) vào đó, hoặc bấm nút Chọn thư mục bên dưới."
-             en:@"Open Files app → On My iPhone/iPad → UFC Undisputed 3 → assets and copy your extracted Xbox 360 game files (including default.xex) there, or tap Import Folder below."];
-
-  UIButton* importBtn = [self makePillButton:[self L:@"📁 Chọn / Nhập thư mục assets" en:@"📁 Import assets Folder"]
-                                          bg:([self isDark] ? MiaoColor(0x382A42, 1.0) : MiaoColor(0xFCE2EC, 1.0))
-                                          fg:[self textPrimary]
-                                      action:@selector(importAssetsFolder)];
-
-  [st addArrangedSubview:statusTitle];
-  [st addArrangedSubview:statusDesc];
-  [st addArrangedSubview:importBtn];
-  [self.contentStack addArrangedSubview:statusCard];
-
-  // Active Profile Summary Card
-  NSUserDefaults* d = [NSUserDefaults standardUserDefaults];
-  NSArray* resNames = @[@"540p (0.75x)", @"720p (1x)", @"1080p (1.5x)", @"1440p (2x)"];
-  NSInteger rIdx = MIN(MAX([d integerForKey:kPrefResIdx], 0), 3);
-  NSString* fpsStr = ([d integerForKey:kPrefFpsIdx] == 0) ? @"30 FPS" : @"60 FPS";
-  BOOL ram6 = [d boolForKey:kPrefRam6GB];
-
-  UIStackView* sumStack = nil;
-  UIView* sumCard = [self makeCardWithStack:&sumStack];
-  UILabel* sumTitle = [[UILabel alloc] init];
-  sumTitle.text = [self L:@"⚙️ Cấu hình đang bật" en:@"⚙️ Active Launch Profile"];
-  sumTitle.font = [UIFont systemFontOfSize:15 weight:UIFontWeightBold];
-  sumTitle.textColor = [self textPrimary];
-
-  UILabel* sumVal = [[UILabel alloc] init];
-  sumVal.font = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium];
-  sumVal.textColor = [self textSecondary];
-  sumVal.numberOfLines = 0;
-  sumVal.text = [NSString stringWithFormat:@"• %@  •  %@  •  %@\n• Vulkan (MoltenVK)  •  Log: miaoufc3.log",
-                 resNames[rIdx], fpsStr,
-                 ram6 ? [self L:@"Tối ưu RAM 6GB: BẬT" en:@"6GB RAM Mode: ON"]
-                      : [self L:@"Tối ưu RAM 6GB: TẮT" en:@"6GB RAM Mode: OFF"]];
-
-  [sumStack addArrangedSubview:sumTitle];
-  [sumStack addArrangedSubview:sumVal];
-  [self.contentStack addArrangedSubview:sumCard];
-
-  // Big PLAY button
-  UIButton* playBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-  [playBtn setTitle:[self L:@"▶  CHƠI UFC UNDISPUTED 3" en:@"▶  PLAY UFC UNDISPUTED 3"] forState:UIControlStateNormal];
-  [playBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-  playBtn.titleLabel.font = [UIFont systemFontOfSize:18 weight:UIFontWeightHeavy];
-  playBtn.backgroundColor = [self accentColor];
-  playBtn.layer.cornerRadius = 18;
-  playBtn.translatesAutoresizingMaskIntoConstraints = NO;
-  [playBtn.heightAnchor constraintEqualToConstant:58].active = YES;
-  [playBtn addTarget:self action:@selector(playPressed) forControlEvents:UIControlEventTouchUpInside];
-  [self.contentStack addArrangedSubview:playBtn];
-}
-
-- (UIView*)makeSwitchRow:(NSString*)title subtitle:(NSString*)sub key:(NSString*)prefKey tag:(NSInteger)tag {
-  UIStackView* row = [[UIStackView alloc] init];
-  row.axis = UILayoutConstraintAxisHorizontal;
-  row.alignment = UIStackViewAlignmentCenter;
-  row.spacing = 12;
-
-  UIStackView* col = [[UIStackView alloc] init];
-  col.axis = UILayoutConstraintAxisVertical;
-  col.spacing = 2;
-
+- (UILabel*)makeRightActionLabel {
   UILabel* lbl = [[UILabel alloc] init];
-  lbl.text = title;
-  lbl.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
-  lbl.textColor = [self textPrimary];
-
-  UILabel* subLbl = [[UILabel alloc] init];
-  subLbl.text = sub;
-  subLbl.font = [UIFont systemFontOfSize:12];
-  subLbl.textColor = [self textSecondary];
-  subLbl.numberOfLines = 0;
-
-  [col addArrangedSubview:lbl];
-  [col addArrangedSubview:subLbl];
-
-  UISwitch* sw = [[UISwitch alloc] init];
-  sw.on = [[NSUserDefaults standardUserDefaults] boolForKey:prefKey];
-  sw.onTintColor = [self accentColor];
-  sw.tag = tag;
-  [sw addTarget:self action:@selector(switchChanged:) forControlEvents:UIControlEventValueChanged];
-
-  [row addArrangedSubview:col];
-  [row addArrangedSubview:sw];
-  return row;
+  lbl.font = [UIFont systemFontOfSize:14.5 weight:UIFontWeightMedium];
+  lbl.textColor = [UIColor colorWithRed:1.0 green:0.93 blue:0.96 alpha:0.92];
+  lbl.textAlignment = NSTextAlignmentRight;
+  lbl.translatesAutoresizingMaskIntoConstraints = NO;
+  return lbl;
 }
 
-- (void)buildGraphicsTab {
+- (void)pinAccessory:(UIView*)view intoRow:(MiaoGlassRow*)row width:(CGFloat)width height:(CGFloat)height {
+  view.translatesAutoresizingMaskIntoConstraints = NO;
+  [row.accessoryContainer addSubview:view];
+  NSMutableArray* c = [NSMutableArray arrayWithArray:@[
+    [view.topAnchor constraintEqualToAnchor:row.accessoryContainer.topAnchor],
+    [view.bottomAnchor constraintEqualToAnchor:row.accessoryContainer.bottomAnchor],
+    [view.leadingAnchor constraintEqualToAnchor:row.accessoryContainer.leadingAnchor],
+    [view.trailingAnchor constraintEqualToAnchor:row.accessoryContainer.trailingAnchor],
+  ]];
+  if (width > 0) [c addObject:[view.widthAnchor constraintEqualToConstant:width]];
+  if (height > 0) [c addObject:[view.heightAnchor constraintEqualToConstant:height]];
+  [NSLayoutConstraint activateConstraints:c];
+}
+
+- (void)buildSettingsRows {
   NSUserDefaults* d = [NSUserDefaults standardUserDefaults];
+  __weak typeof(self) weakSelf = self;
 
-  UIStackView* gfxStack = nil;
-  UIView* gfxCard = [self makeCardWithStack:&gfxStack];
+  // 1. Resolution (720p | 1080p) — like MK11 Docked | Handheld
+  self.rowRes = [[MiaoGlassRow alloc] initWithSymbol:@"display" title:@"Resolution" hasInfo:NO];
+  NSInteger resIdx = ([d integerForKey:kPrefResScale] >= 2) ? 1 : 0;
+  self.segRes = [[MiaoPillSegment alloc] initWithTitles:@[@"720p", @"1080p"] selectedIndex:resIdx];
+  self.segRes.onChange = ^(NSInteger idx) {
+    [[NSUserDefaults standardUserDefaults] setInteger:(idx == 1 ? 2 : 1) forKey:kPrefResScale];
+  };
+  [self pinAccessory:self.segRes intoRow:self.rowRes width:158.0 height:32.0];
+  [self.rowsStack addArrangedSubview:self.rowRes];
 
-  UILabel* resLbl = [[UILabel alloc] init];
-  resLbl.text = [self L:@"Độ phân giải dựng hình (Resolution)" en:@"Render Resolution"];
-  resLbl.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
-  resLbl.textColor = [self textPrimary];
+  // 2. Frame Rate (30 FPS | 60 FPS)
+  self.rowFps = [[MiaoGlassRow alloc] initWithSymbol:@"gauge.with.dots.needle.67percent" title:@"Frame rate" hasInfo:NO];
+  NSInteger fpsIdx = ([d integerForKey:kPrefFpsCap] <= 30) ? 0 : 1;
+  self.segFps = [[MiaoPillSegment alloc] initWithTitles:@[@"30 FPS", @"60 FPS"] selectedIndex:fpsIdx];
+  self.segFps.onChange = ^(NSInteger idx) {
+    [[NSUserDefaults standardUserDefaults] setInteger:(idx == 0 ? 30 : 60) forKey:kPrefFpsCap];
+  };
+  [self pinAccessory:self.segFps intoRow:self.rowFps width:158.0 height:32.0];
+  [self.rowsStack addArrangedSubview:self.rowFps];
 
-  UISegmentedControl* resSeg = [[UISegmentedControl alloc] initWithItems:@[@"540p", @"720p (1x)", @"1080p", @"1440p (2x)"]];
-  resSeg.selectedSegmentIndex = MIN(MAX([d integerForKey:kPrefResIdx], 0), 3);
-  resSeg.selectedSegmentTintColor = [self accentColor];
-  [resSeg addTarget:self action:@selector(resChanged:) forControlEvents:UIControlEventValueChanged];
+  // 3. Language Dropdown (Tiếng Việt ⌄ / English ⌄) — exact MK11 menu style
+  self.rowLang = [[MiaoGlassRow alloc] initWithSymbol:@"globe" title:@"Language" hasInfo:NO];
+  self.langMenuButton = [UIButton buttonWithType:UIButtonTypeSystem];
+  self.langMenuButton.showsMenuAsPrimaryAction = YES;
+  self.langMenuButton.tintColor = [UIColor whiteColor];
+  self.langMenuButton.titleLabel.font = [UIFont systemFontOfSize:14.5 weight:UIFontWeightMedium];
+  [self rebuildLanguageMenu];
+  [self pinAccessory:self.langMenuButton intoRow:self.rowLang width:0 height:32.0];
+  [self.rowsStack addArrangedSubview:self.rowLang];
 
-  UILabel* fpsLbl = [[UILabel alloc] init];
-  fpsLbl.text = [self L:@"Giới hạn khung hình (Target FPS)" en:@"Target Frame Rate"];
-  fpsLbl.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
-  fpsLbl.textColor = [self textPrimary];
+  // 4. Theme Backdrop (Sakura Pink | Deep Rose)
+  self.rowTheme = [[MiaoGlassRow alloc] initWithSymbol:@"paintpalette" title:@"Sakura backdrop" hasInfo:NO];
+  NSInteger themeIdx = [d integerForKey:kPrefThemePink];
+  self.segTheme = [[MiaoPillSegment alloc] initWithTitles:@[@"Sakura", @"Night"] selectedIndex:themeIdx];
+  self.segTheme.onChange = ^(NSInteger idx) {
+    [[NSUserDefaults standardUserDefaults] setInteger:idx forKey:kPrefThemePink];
+    [weakSelf applyThemeColors];
+  };
+  [self pinAccessory:self.segTheme intoRow:self.rowTheme width:158.0 height:32.0];
+  [self.rowsStack addArrangedSubview:self.rowTheme];
 
-  UISegmentedControl* fpsSeg = [[UISegmentedControl alloc] initWithItems:@[@"30 FPS", @"60 FPS"]];
-  fpsSeg.selectedSegmentIndex = MIN(MAX([d integerForKey:kPrefFpsIdx], 0), 1);
-  fpsSeg.selectedSegmentTintColor = [self accentColor];
-  [fpsSeg addTarget:self action:@selector(fpsChanged:) forControlEvents:UIControlEventValueChanged];
+  // 5. 6 GB RAM Optimizer (UISwitch)
+  self.rowRam = [[MiaoGlassRow alloc] initWithSymbol:@"memorychip" title:@"6 GB RAM Optimizer" hasInfo:YES];
+  self.ramSwitch = [[UISwitch alloc] init];
+  self.ramSwitch.on = [d boolForKey:kPrefRam6GB];
+  self.ramSwitch.onTintColor = MiaoColor(0xFF4D8D, 1.0);
+  [self.ramSwitch addTarget:self action:@selector(ramSwitchChanged:) forControlEvents:UIControlEventValueChanged];
+  [self pinAccessory:self.ramSwitch intoRow:self.rowRam width:0 height:0];
+  self.rowRam.onInfoTapped = ^{
+    [weakSelf showInfoTitle:[weakSelf T:@"Tối ưu RAM 6GB" en:@"6 GB RAM Optimizer"]
+                    message:[weakSelf T:@"Giảm bộ nhớ đệm GPU & giải phóng tài nguyên nền giúp máy 6GB RAM tránh bị iOS đóng đột ngột (Jetsam)."
+                                     en:@"Reduces GPU cache pressure and frees background buffers to prevent iOS Jetsam kills on 6 GB RAM devices."]];
+  };
+  [self.rowsStack addArrangedSubview:self.rowRam];
 
-  [gfxStack addArrangedSubview:resLbl];
-  [gfxStack addArrangedSubview:resSeg];
-  [gfxStack addArrangedSubview:fpsLbl];
-  [gfxStack addArrangedSubview:fpsSeg];
-  [self.contentStack addArrangedSubview:gfxCard];
+  // 6. V-Sync (UISwitch)
+  self.rowVsync = [[MiaoGlassRow alloc] initWithSymbol:@"sparkles.tv" title:@"V-Sync" hasInfo:YES];
+  self.vsyncSwitch = [[UISwitch alloc] init];
+  self.vsyncSwitch.on = [d boolForKey:kPrefVsync];
+  self.vsyncSwitch.onTintColor = MiaoColor(0xFF4D8D, 1.0);
+  [self.vsyncSwitch addTarget:self action:@selector(vsyncSwitchChanged:) forControlEvents:UIControlEventValueChanged];
+  [self pinAccessory:self.vsyncSwitch intoRow:self.rowVsync width:0 height:0];
+  self.rowVsync.onInfoTapped = ^{
+    [weakSelf showInfoTitle:@"V-Sync"
+                    message:[weakSelf T:@"Đồng bộ khung hình với màn hình iPhone/iPad (MoltenVK) để hạn chế xé hình và giảm nóng máy."
+                                     en:@"Synchronizes MoltenVK frame presentation with display refresh to eliminate tearing and reduce heat."]];
+  };
+  [self.rowsStack addArrangedSubview:self.rowVsync];
 
-  UIStackView* optStack = nil;
-  UIView* optCard = [self makeCardWithStack:&optStack];
+  // 7. Game Assets Folder (like MK11 Cloud saves -> Choose Folder...)
+  self.rowAssets = [[MiaoGlassRow alloc] initWithSymbol:@"folder" title:@"Game assets" hasInfo:YES];
+  self.assetsValueLabel = [self makeRightActionLabel];
+  [self pinAccessory:self.assetsValueLabel intoRow:self.rowAssets width:0 height:0];
+  self.rowAssets.onInfoTapped = ^{
+    [weakSelf showInfoTitle:[weakSelf T:@"Thư mục assets/" en:@"Game assets/ Folder"]
+                    message:[weakSelf T:@"Giải nén file ISO Xbox 360 của UFC Undisputed 3 (gồm default.xex và toàn bộ dữ liệu game) rồi chọn thư mục đó hoặc chép vào Tệp → Trên iPhone của tôi → UFC Undisputed 3 → assets."
+                                     en:@"Extract your UFC Undisputed 3 Xbox 360 ISO (containing default.xex and game files) and pick that folder here, or copy into Files → On My iPhone → UFC Undisputed 3 → assets."]];
+  };
+  self.rowAssets.onRowTapped = ^{
+    weakSelf.pickingModFolder = NO;
+    [weakSelf openFolderPicker];
+  };
+  [self.rowsStack addArrangedSubview:self.rowAssets];
 
-  [optStack addArrangedSubview:[self makeSwitchRow:[self L:@"Chế độ tối ưu RAM 6GB (12 Pro Max / A14)" en:@"6GB RAM Optimization (12 Pro Max / A14)"]
-                                          subtitle:[self L:@"Giảm RAM tiêu thụ, tắt readback & cache thừa để tránh iOS văng app"
-                                                        en:@"Reduces memory footprint & disables extra readback buffers to prevent iOS jetsam"]
-                                               key:kPrefRam6GB tag:101]];
-  [optStack addArrangedSubview:[self makeSwitchRow:[self L:@"Tắt Bloom (No Bloom)" en:@"Disable Bloom"]
-                                          subtitle:[self L:@"Giúp hình ảnh gọn hơn và tăng FPS trên GPU di động"
-                                                        en:@"Cleaner image & higher GPU performance on iPhone/iPad"]
-                                               key:kPrefNoBloom tag:102]];
-  [optStack addArrangedSubview:[self makeSwitchRow:[self L:@"Tắt làm mờ nền (No DoF)" en:@"Disable Depth of Field"]
-                                          subtitle:[self L:@"Tắt hậu kỳ Depth of Field để tiết kiệm GPU"
-                                                        en:@"Disables post-process DoF blur to save GPU time"]
-                                               key:kPrefNoDof tag:103]];
-  [optStack addArrangedSubview:[self makeSwitchRow:[self L:@"Cắt cảnh 60 FPS (Cutscene 60)" en:@"60 FPS Cutscenes"]
-                                          subtitle:[self L:@"Chạy hoạt cảnh ra sân ở 60 FPS (khuyên tắt nếu máy nóng)"
-                                                        en:@"Runs walkouts & intros at 60 FPS (disable if throttling)"]
-                                               key:kPrefCs60 tag:104]];
-  [optStack addArrangedSubview:[self makeSwitchRow:[self L:@"Mở khoá toàn bộ võ sĩ (Unlock All)" en:@"Unlock All Fighters"]
-                                          subtitle:[self L:@"Mở sẵn toàn bộ võ sĩ & chế độ trong game"
-                                                        en:@"Unlocks all roster fighters and modes automatically"]
-                                               key:kPrefUnlockAll tag:105]];
+  // 8. Mod Packs
+  self.rowMods = [[MiaoGlassRow alloc] initWithSymbol:@"shippingbox" title:@"Mod packs" hasInfo:YES];
+  self.modsValueLabel = [self makeRightActionLabel];
+  [self pinAccessory:self.modsValueLabel intoRow:self.rowMods width:0 height:0];
+  self.rowMods.onInfoTapped = ^{
+    [weakSelf showInfoTitle:[weakSelf T:@"Gói Mod (Mod Packs)" en:@"Mod Packs"]
+                    message:[weakSelf T:@"Bật/tắt hoặc nhập thêm mod đặt trong thư mục Documents/mods/."
+                                     en:@"Enable, disable, or import mod folders stored in Documents/mods/."]];
+  };
+  self.rowMods.onRowTapped = ^{
+    [weakSelf openModsActionSheet];
+  };
+  [self.rowsStack addArrangedSubview:self.rowMods];
 
-  UIButton* resetBtn = [self makePillButton:[self L:@"↺ Khôi phục cài đặt mặc định" en:@"↺ Reset to Recommended Defaults"]
-                                         bg:([self isDark] ? MiaoColor(0x382A42, 1.0) : MiaoColor(0xFCE2EC, 1.0))
-                                         fg:[self textPrimary]
-                                     action:@selector(resetDefaults)];
-  [optStack addArrangedSubview:resetBtn];
-  [self.contentStack addArrangedSubview:optCard];
+  // 9. Launch Log (miaoufc3.log)
+  self.rowLog = [[MiaoGlassRow alloc] initWithSymbol:@"doc.text" title:@"Launch log" hasInfo:NO];
+  self.logValueLabel = [self makeRightActionLabel];
+  [self pinAccessory:self.logValueLabel intoRow:self.rowLog width:0 height:0];
+  self.rowLog.onRowTapped = ^{
+    [weakSelf openLogSheet];
+  };
+  [self.rowsStack addArrangedSubview:self.rowLog];
+
+  // 10. Discord Credit
+  self.rowDiscord = [[MiaoGlassRow alloc] initWithSymbol:@"bubble.left.and.bubble.right.fill" title:@"Discord" hasInfo:NO];
+  self.discordValueLabel = [self makeRightActionLabel];
+  self.discordValueLabel.text = @"Miaomiaocutene ›";
+  [self pinAccessory:self.discordValueLabel intoRow:self.rowDiscord width:0 height:0];
+  self.rowDiscord.onRowTapped = ^{
+    NSURL* url = [NSURL URLWithString:kMiaoDiscordURL];
+    if (url) [[UIApplication sharedApplication] openURL:url options:@{} completionHandler:nil];
+  };
+  [self.rowsStack addArrangedSubview:self.rowDiscord];
 }
 
-- (void)buildModsTab {
-  NSString* modsDir = [self.docsDir stringByAppendingPathComponent:@"mods"];
-  NSArray* items = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:modsDir error:nil];
-  NSUInteger count = items ? items.count : 0;
+- (void)rebuildLanguageMenu {
+  __weak typeof(self) weakSelf = self;
+  UIAction* viAct = [UIAction actionWithTitle:@"Tiếng Việt"
+                                        image:nil
+                                   identifier:nil
+                                      handler:^(__kindof UIAction* action) {
+                                        (void)action;
+                                        [[NSUserDefaults standardUserDefaults] setObject:@"vi" forKey:kPrefLang];
+                                        [weakSelf rebuildLanguageMenu];
+                                        [weakSelf refreshLocalizedTexts];
+                                      }];
+  viAct.state = [self isVI] ? UIMenuElementStateOn : UIMenuElementStateOff;
 
-  UIStackView* st = nil;
-  UIView* card = [self makeCardWithStack:&st];
+  UIAction* enAct = [UIAction actionWithTitle:@"English"
+                                        image:nil
+                                   identifier:nil
+                                      handler:^(__kindof UIAction* action) {
+                                        (void)action;
+                                        [[NSUserDefaults standardUserDefaults] setObject:@"en" forKey:kPrefLang];
+                                        [weakSelf rebuildLanguageMenu];
+                                        [weakSelf refreshLocalizedTexts];
+                                      }];
+  enAct.state = ![self isVI] ? UIMenuElementStateOn : UIMenuElementStateOff;
 
-  UILabel* title = [[UILabel alloc] init];
-  title.font = [UIFont systemFontOfSize:16 weight:UIFontWeightBold];
-  title.textColor = [self textPrimary];
-  title.text = [NSString stringWithFormat:[self L:@"🧩 Thư mục Mods (%lu mục)" en:@"🧩 Mods Folder (%lu items)"], (unsigned long)count];
-
-  UILabel* desc = [[UILabel alloc] init];
-  desc.font = [UIFont systemFontOfSize:13];
-  desc.textColor = [self textSecondary];
-  desc.numberOfLines = 0;
-  desc.text = [self L:@"Hỗ trợ gói Mod Pack (Ultimate Dream Battle, DLC...). Chép vào Tệp → UFC Undisputed 3 → mods hoặc chọn bằng nút dưới."
-                   en:@"Supports Mod Packs (Ultimate Dream Battle, DLC...). Copy into Files → UFC Undisputed 3 → mods or import below."];
-
-  [st addArrangedSubview:title];
-  [st addArrangedSubview:desc];
-  [st addArrangedSubview:[self makeSwitchRow:[self L:@"Bật tải Mods (mods_root)" en:@"Enable Mods Folder"]
-                                    subtitle:[self L:@"Tự nạp gói mod từ thư mục mods/ khi mở game" en:@"Load mod packs from mods/ at launch"]
-                                         key:kPrefModsOn tag:106]];
-
-  UIButton* importBtn = [self makePillButton:[self L:@"📁 Nhập thư mục Mod Pack" en:@"📁 Import Mod Pack Folder"]
-                                          bg:[self accentColor]
-                                          fg:[UIColor whiteColor]
-                                      action:@selector(importModsFolder)];
-  [st addArrangedSubview:importBtn];
-  [self.contentStack addArrangedSubview:card];
+  self.langMenuButton.menu = [UIMenu menuWithChildren:@[viAct, enAct]];
+  NSString* label = [self isVI] ? @"Tiếng Việt ⌄" : @"English ⌄";
+  [self.langMenuButton setTitle:label forState:UIControlStateNormal];
 }
 
-- (void)buildLogTab {
-  UIStackView* st = nil;
-  UIView* card = [self makeCardWithStack:&st];
+- (void)refreshLocalizedTexts {
+  UIImageSymbolConfiguration* playCfg =
+      [UIImageSymbolConfiguration configurationWithPointSize:15.0 weight:UIImageSymbolWeightBold];
+  [self.playButton setImage:[UIImage systemImageNamed:@"play.fill" withConfiguration:playCfg]
+                   forState:UIControlStateNormal];
+  self.playButton.tintColor = [UIColor whiteColor];
+  [self.playButton setTitle:[self T:@"  Chơi" en:@"  Play"] forState:UIControlStateNormal];
 
-  UILabel* title = [[UILabel alloc] init];
-  title.text = @"📄 miaoufc3.log";
-  title.font = [UIFont systemFontOfSize:16 weight:UIFontWeightBold];
-  title.textColor = [self textPrimary];
+  self.rowRes.titleLabel.text     = [self T:@"Độ phân giải" en:@"Resolution"];
+  self.rowFps.titleLabel.text     = [self T:@"Tốc độ khung hình" en:@"Frame rate"];
+  self.rowLang.titleLabel.text    = [self T:@"Ngôn ngữ" en:@"Language"];
+  self.rowTheme.titleLabel.text   = [self T:@"Nền Sakura" en:@"Sakura backdrop"];
+  self.rowRam.titleLabel.text     = [self T:@"Tối ưu RAM 6GB" en:@"6 GB RAM Optimizer"];
+  self.rowVsync.titleLabel.text   = @"V-Sync";
+  self.rowAssets.titleLabel.text  = [self T:@"Dữ liệu game" en:@"Game assets"];
+  self.rowMods.titleLabel.text    = [self T:@"Gói Mod" en:@"Mod packs"];
+  self.rowLog.titleLabel.text     = [self T:@"Nhật ký khởi chạy" en:@"Launch log"];
+  self.rowDiscord.titleLabel.text = @"Discord";
 
-  UIStackView* btnRow = [[UIStackView alloc] init];
-  btnRow.axis = UILayoutConstraintAxisHorizontal;
-  btnRow.spacing = 8;
-  btnRow.distribution = UIStackViewDistributionFillEqually;
-
-  UIButton* refreshBtn = [self makePillButton:[self L:@"Làm mới" en:@"Refresh"]
-                                           bg:([self isDark] ? MiaoColor(0x382A42, 1.0) : MiaoColor(0xFCE2EC, 1.0))
-                                           fg:[self textPrimary]
-                                       action:@selector(reloadLogText)];
-  UIButton* copyBtn = [self makePillButton:[self L:@"Sao chép" en:@"Copy"]
-                                        bg:([self isDark] ? MiaoColor(0x382A42, 1.0) : MiaoColor(0xFCE2EC, 1.0))
-                                        fg:[self textPrimary]
-                                    action:@selector(copyLogText)];
-  self.shareLogBtn = [self makePillButton:[self L:@"Chia sẻ" en:@"Share"]
-                                       bg:[self accentColor]
-                                       fg:[UIColor whiteColor]
-                                   action:@selector(shareLogFile)];
-  [btnRow addArrangedSubview:refreshBtn];
-  [btnRow addArrangedSubview:copyBtn];
-  [btnRow addArrangedSubview:self.shareLogBtn];
-
-  self.logTextView = [[UITextView alloc] init];
-  self.logTextView.editable = NO;
-  self.logTextView.font = [UIFont monospacedSystemFontOfSize:11.5 weight:UIFontWeightRegular];
-  self.logTextView.backgroundColor = [self isDark] ? MiaoColor(0x120E14, 1.0) : MiaoColor(0xFAF2F5, 1.0);
-  self.logTextView.textColor = [self textPrimary];
-  self.logTextView.layer.cornerRadius = 12;
-  self.logTextView.translatesAutoresizingMaskIntoConstraints = NO;
-  [self.logTextView.heightAnchor constraintEqualToConstant:320].active = YES;
-
-  [st addArrangedSubview:title];
-  [st addArrangedSubview:btnRow];
-  [st addArrangedSubview:self.logTextView];
-  [self.contentStack addArrangedSubview:card];
-  [self reloadLogText];
-}
-
-#pragma mark - Actions
-
-- (void)toggleLanguage {
-  NSUserDefaults* d = [NSUserDefaults standardUserDefaults];
-  [d setObject:([self isVI] ? @"en" : @"vi") forKey:kPrefLang];
-  [d synchronize];
-  [self applyThemeAndRebuildContent];
-}
-
-- (void)toggleTheme {
-  NSUserDefaults* d = [NSUserDefaults standardUserDefaults];
-  [d setBool:![self isDark] forKey:kPrefDark];
-  [d synchronize];
-  [self applyThemeAndRebuildContent];
-}
-
-- (void)openDiscord {
-  NSURL* url = [NSURL URLWithString:kDiscordURL];
-  [[UIApplication sharedApplication] openURL:url options:@{} completionHandler:nil];
-}
-
-- (void)tabChanged:(UISegmentedControl*)seg {
-  self.selectedTab = seg.selectedSegmentIndex;
-  [self applyThemeAndRebuildContent];
-}
-
-- (void)jumpToLogTab {
-  self.selectedTab = 3;
-  self.tabControl.selectedSegmentIndex = 3;
-  [self applyThemeAndRebuildContent];
-}
-
-- (void)resChanged:(UISegmentedControl*)seg {
-  [[NSUserDefaults standardUserDefaults] setInteger:seg.selectedSegmentIndex forKey:kPrefResIdx];
-  [[NSUserDefaults standardUserDefaults] synchronize];
-  MiaoWriteArgsTxt(self.docsDir);
-}
-
-- (void)fpsChanged:(UISegmentedControl*)seg {
-  [[NSUserDefaults standardUserDefaults] setInteger:seg.selectedSegmentIndex forKey:kPrefFpsIdx];
-  [[NSUserDefaults standardUserDefaults] synchronize];
-  MiaoWriteArgsTxt(self.docsDir);
-}
-
-- (void)switchChanged:(UISwitch*)sw {
-  NSUserDefaults* d = [NSUserDefaults standardUserDefaults];
-  switch (sw.tag) {
-    case 101:
-      [d setBool:sw.on forKey:kPrefRam6GB];
-      if (sw.on) {
-        [d setBool:YES forKey:kPrefNoBloom];
-        [d setBool:YES forKey:kPrefNoDof];
-      }
-      break;
-    case 102: [d setBool:sw.on forKey:kPrefNoBloom]; break;
-    case 103: [d setBool:sw.on forKey:kPrefNoDof]; break;
-    case 104: [d setBool:sw.on forKey:kPrefCs60]; break;
-    case 105: [d setBool:sw.on forKey:kPrefUnlockAll]; break;
-    case 106: [d setBool:sw.on forKey:kPrefModsOn]; break;
-    default: break;
+  BOOL ready = [self hasValidAssets];
+  if (ready) {
+    self.assetsValueLabel.text = [self T:@"Đã sẵn sàng ✓" en:@"Ready ✓"];
+    self.assetsValueLabel.textColor = MiaoColor(0x98F5C4, 1.0);
+    [self.statusBadge setTitle:[self T:@"● Đã có dữ liệu game" en:@"● Game Assets Ready"]
+                      forState:UIControlStateNormal];
+    [self.statusBadge setTitleColor:MiaoColor(0x98F5C4, 1.0) forState:UIControlStateNormal];
+  } else {
+    self.assetsValueLabel.text = [self T:@"Chọn thư mục..." en:@"Choose Folder..."];
+    self.assetsValueLabel.textColor = [UIColor colorWithRed:1.0 green:0.93 blue:0.96 alpha:0.92];
+    [self.statusBadge setTitle:[self T:@"⚠ Chưa có assets/ · Chạm để nhập" en:@"⚠ Missing assets/ · Tap to import"]
+                      forState:UIControlStateNormal];
+    [self.statusBadge setTitleColor:MiaoColor(0xFFD6E7, 1.0) forState:UIControlStateNormal];
   }
-  [d synchronize];
-  MiaoWriteArgsTxt(self.docsDir);
-  if (sw.tag == 101) [self applyThemeAndRebuildContent];
+
+  NSInteger totalMods = (NSInteger)[self listModFolders].count;
+  NSInteger activeMods = [self enabledModsCount];
+  if (totalMods == 0) {
+    self.modsValueLabel.text = [self T:@"Nhập Mod..." en:@"Import Mod..."];
+  } else {
+    self.modsValueLabel.text = [NSString stringWithFormat:[self T:@"%ld/%ld đang bật ›" en:@"%ld/%ld active ›"],
+                                (long)activeMods, (long)totalMods];
+  }
+
+  self.logValueLabel.text = [self T:@"Xem miaoufc3.log ›" en:@"View miaoufc3.log ›"];
 }
 
-- (void)resetDefaults {
-  [[NSUserDefaults standardUserDefaults] setBool:NO forKey:kPrefInited];
-  MiaoEnsureDefaultPrefs();
-  MiaoWriteArgsTxt(self.docsDir);
-  [self applyThemeAndRebuildContent];
+- (void)ramSwitchChanged:(UISwitch*)sender {
+  [[NSUserDefaults standardUserDefaults] setBool:sender.isOn forKey:kPrefRam6GB];
 }
 
-- (void)importAssetsFolder {
-  self.pickingMods = NO;
-  UIDocumentPickerViewController* picker =
-      [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:@[UTTypeFolder]];
-  picker.delegate = self;
-  picker.allowsMultipleSelection = NO;
-  [self presentViewController:picker animated:YES completion:nil];
+- (void)vsyncSwitchChanged:(UISwitch*)sender {
+  [[NSUserDefaults standardUserDefaults] setBool:sender.isOn forKey:kPrefVsync];
 }
 
-- (void)importModsFolder {
-  self.pickingMods = YES;
-  UIDocumentPickerViewController* picker =
-      [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:@[UTTypeFolder]];
-  picker.delegate = self;
-  picker.allowsMultipleSelection = NO;
-  [self presentViewController:picker animated:YES completion:nil];
+- (void)playDown {
+  [UIView animateWithDuration:0.10 animations:^{
+    self.playButton.transform = CGAffineTransformMakeScale(0.95, 0.95);
+  }];
 }
 
-- (void)documentPicker:(UIDocumentPickerViewController*)controller didPickDocumentsAtURLs:(NSArray<NSURL*>*)urls {
-  NSURL* src = urls.firstObject;
-  if (!src) return;
-  BOOL scoped = [src startAccessingSecurityScopedResource];
-  NSString* destName = self.pickingMods ? @"mods" : @"assets";
-  NSString* destPath = [self.docsDir stringByAppendingPathComponent:destName];
-  NSFileManager* fm = [NSFileManager defaultManager];
+- (void)playUp {
+  [UIView animateWithDuration:0.14 animations:^{
+    self.playButton.transform = CGAffineTransformIdentity;
+  }];
+}
 
-  dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-    [fm createDirectoryAtPath:destPath withIntermediateDirectories:YES attributes:nil error:nil];
-    NSArray* items = [fm contentsOfDirectoryAtPath:src.path error:nil];
-    for (NSString* item in items) {
-      NSString* s = [src.path stringByAppendingPathComponent:item];
-      NSString* t = [destPath stringByAppendingPathComponent:item];
-      [fm removeItemAtPath:t error:nil];
-      [fm copyItemAtPath:s toPath:t error:nil];
+- (void)writeArgsFile {
+  NSUserDefaults* d = [NSUserDefaults standardUserDefaults];
+  NSInteger resScale = MAX(1, [d integerForKey:kPrefResScale]);
+  NSInteger fpsCap   = ([d integerForKey:kPrefFpsCap] <= 30) ? 30 : 60;
+  BOOL vsync         = [d boolForKey:kPrefVsync];
+  BOOL ram6gb        = [d boolForKey:kPrefRam6GB];
+
+  NSMutableArray<NSString*>* lines = [NSMutableArray array];
+  [lines addObject:[NSString stringWithFormat:@"--resolution_scale=%ld", (long)resScale]];
+  [lines addObject:[NSString stringWithFormat:@"--vsync=%@", vsync ? @"true" : @"false"]];
+  [lines addObject:[NSString stringWithFormat:@"--target_fps=%ld", (long)fpsCap]];
+  if (ram6gb) {
+    [lines addObject:@"--miao_ram_opt=6gb"];
+  }
+
+  NSDictionary* map = [d dictionaryForKey:kPrefModsMap] ?: @{};
+  for (NSString* mod in [self listModFolders]) {
+    if ([map[mod] boolValue]) {
+      [lines addObject:[NSString stringWithFormat:@"--miao_mod=%@", mod]];
     }
-    if (scoped) [src stopAccessingSecurityScopedResource];
-    dispatch_async(dispatch_get_main_queue(), ^{
-      [self applyThemeAndRebuildContent];
-    });
-  });
+  }
+
+  NSString* argsPath = [self.docsDir stringByAppendingPathComponent:@"args.txt"];
+  NSString* content = [[lines componentsJoinedByString:@"\n"] stringByAppendingString:@"\n"];
+  [content writeToFile:argsPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
 }
 
-- (void)reloadLogText {
-  NSString* logPath = [self.docsDir stringByAppendingPathComponent:@"miaoufc3.log"];
-  NSData* data = [NSData dataWithContentsOfFile:logPath];
-  if (!data || data.length == 0) {
-    self.logTextView.text = [self L:@"(Chưa có log trong miaoufc3.log)" en:@"(No logs yet in miaoufc3.log)"];
+- (void)handlePlayTapped {
+  [self playUp];
+  if (![self hasValidAssets]) {
+    UIAlertController* alert = [UIAlertController
+        alertControllerWithTitle:[self T:@"Chưa có dữ liệu game (assets/)" en:@"Missing Game Assets (assets/)"]
+                         message:[self T:@"Cần có file default.xex và toàn bộ dữ liệu giải nén từ ISO UFC Undisputed 3 trong thư mục assets/ để vào game. Cậu muốn chọn thư mục ngay không?"
+                                      en:@"UFC Undisputed 3 requires extracted Xbox 360 ISO files (including default.xex) inside assets/. Would you like to select the folder now?"]
+                  preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:[self T:@"Chọn thư mục assets" en:@"Choose Folder"]
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction* a) {
+                                              (void)a;
+                                              self.pickingModFolder = NO;
+                                              [self openFolderPicker];
+                                            }]];
+    [alert addAction:[UIAlertAction actionWithTitle:[self T:@"Vẫn thử chạy" en:@"Launch Anyway"]
+                                              style:UIAlertActionStyleDestructive
+                                            handler:^(UIAlertAction* a) {
+                                              (void)a;
+                                              [self writeArgsFile];
+                                              if (self.onPlayTapped) self.onPlayTapped();
+                                            }]];
+    [alert addAction:[UIAlertAction actionWithTitle:[self T:@"Huỷ" en:@"Cancel"]
+                                              style:UIAlertActionStyleCancel
+                                            handler:nil]];
+    [self presentViewController:alert animated:YES completion:nil];
     return;
   }
-  NSUInteger maxBytes = 65536;
-  if (data.length > maxBytes) {
-    data = [data subdataWithRange:NSMakeRange(data.length - maxBytes, maxBytes)];
-  }
-  NSString* text = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
-  if (!text) text = [[NSString alloc] initWithData:data encoding:NSISOLatin1StringEncoding];
-  self.logTextView.text = text ?: @"";
-  if (self.logTextView.text.length > 0) {
-    [self.logTextView scrollRangeToVisible:NSMakeRange(self.logTextView.text.length - 1, 1)];
-  }
-}
 
-- (void)copyLogText {
-  [UIPasteboard generalPasteboard].string = self.logTextView.text ?: @"";
-}
-
-- (void)shareLogFile {
-  NSString* logPath = [self.docsDir stringByAppendingPathComponent:@"miaoufc3.log"];
-  if (![[NSFileManager defaultManager] fileExistsAtPath:logPath]) return;
-  NSURL* fileURL = [NSURL fileURLWithPath:logPath];
-  UIActivityViewController* act = [[UIActivityViewController alloc] initWithActivityItems:@[fileURL] applicationActivities:nil];
-  if (act.popoverPresentationController && self.shareLogBtn) {
-    act.popoverPresentationController.sourceView = self.shareLogBtn;
-    act.popoverPresentationController.sourceRect = self.shareLogBtn.bounds;
-  }
-  [self presentViewController:act animated:YES completion:nil];
-}
-
-- (void)playPressed {
-  MiaoWriteArgsTxt(self.docsDir);
+  [self writeArgsFile];
   if (self.onPlayTapped) self.onPlayTapped();
+}
+
+- (void)handleStatusBadgeTap {
+  if (![self hasValidAssets]) {
+    self.pickingModFolder = NO;
+    [self openFolderPicker];
+  } else {
+    [self openLogSheet];
+  }
+}
+
+- (void)openFolderPicker {
+  UIDocumentPickerViewController* picker =
+      [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:@[UTTypeFolder]];
+  picker.delegate = self;
+  picker.allowsMultipleSelection = NO;
+  [self presentViewController:picker animated:YES completion:nil];
+}
+
+- (void)documentPicker:(UIDocumentPickerViewController*)controller
+    didPickDocumentsAtURLs:(NSArray<NSURL*>*)urls {
+  (void)controller;
+  NSURL* srcURL = urls.firstObject;
+  if (!srcURL) return;
+
+  BOOL scoped = [srcURL startAccessingSecurityScopedResource];
+  NSFileManager* fm = [NSFileManager defaultManager];
+
+  if (self.pickingModFolder) {
+    NSString* dst = [[self.docsDir stringByAppendingPathComponent:@"mods"]
+        stringByAppendingPathComponent:srcURL.lastPathComponent];
+    [fm removeItemAtPath:dst error:nil];
+    NSError* err = nil;
+    [fm copyItemAtPath:srcURL.path toPath:dst error:&err];
+    if (!err) {
+      NSMutableDictionary* map =
+          [([[NSUserDefaults standardUserDefaults] dictionaryForKey:kPrefModsMap] ?: @{}) mutableCopy];
+      map[srcURL.lastPathComponent] = @YES;
+      [[NSUserDefaults standardUserDefaults] setObject:map forKey:kPrefModsMap];
+    }
+  } else {
+    NSString* assetsDir = [self.docsDir stringByAppendingPathComponent:@"assets"];
+    [fm createDirectoryAtPath:assetsDir withIntermediateDirectories:YES attributes:nil error:nil];
+    NSArray<NSString*>* items = [fm contentsOfDirectoryAtPath:srcURL.path error:nil];
+    for (NSString* item in items) {
+      NSString* srcItem = [srcURL.path stringByAppendingPathComponent:item];
+      NSString* dstItem = [assetsDir stringByAppendingPathComponent:item];
+      [fm removeItemAtPath:dstItem error:nil];
+      [fm copyItemAtPath:srcItem toPath:dstItem error:nil];
+    }
+  }
+
+  if (scoped) [srcURL stopAccessingSecurityScopedResource];
+  [self refreshLocalizedTexts];
+}
+
+- (void)openModsActionSheet {
+  UIAlertController* sheet = [UIAlertController
+      alertControllerWithTitle:[self T:@"Quản lý Mod Packs" en:@"Manage Mod Packs"]
+                       message:[self T:@"Chạm vào mod để Bật/Tắt hoặc nhập thư mục mod mới."
+                                    en:@"Tap a mod to toggle On/Off, or import a new mod folder."]
+                preferredStyle:UIAlertControllerStyleActionSheet];
+
+  NSDictionary* map = [[NSUserDefaults standardUserDefaults] dictionaryForKey:kPrefModsMap] ?: @{};
+  for (NSString* mod in [self listModFolders]) {
+    BOOL on = [map[mod] boolValue];
+    NSString* label = [NSString stringWithFormat:@"%@  %@", on ? @"✅" : @"⬜️", mod];
+    [sheet addAction:[UIAlertAction actionWithTitle:label
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction* a) {
+                                              (void)a;
+                                              NSMutableDictionary* m =
+                                                  [([[NSUserDefaults standardUserDefaults]
+                                                      dictionaryForKey:kPrefModsMap] ?: @{}) mutableCopy];
+                                              m[mod] = @(!on);
+                                              [[NSUserDefaults standardUserDefaults] setObject:m forKey:kPrefModsMap];
+                                              [self refreshLocalizedTexts];
+                                            }]];
+  }
+
+  [sheet addAction:[UIAlertAction actionWithTitle:[self T:@"+ Nhập thư mục Mod" en:@"+ Import Mod Folder"]
+                                            style:UIAlertActionStyleDefault
+                                          handler:^(UIAlertAction* a) {
+                                            (void)a;
+                                            self.pickingModFolder = YES;
+                                            [self openFolderPicker];
+                                          }]];
+  [sheet addAction:[UIAlertAction actionWithTitle:[self T:@"Đóng" en:@"Close"]
+                                            style:UIAlertActionStyleCancel
+                                          handler:nil]];
+
+  sheet.popoverPresentationController.sourceView = self.rowMods;
+  sheet.popoverPresentationController.sourceRect = self.rowMods.bounds;
+  [self presentViewController:sheet animated:YES completion:nil];
+}
+
+- (void)openLogSheet {
+  MiaoLogSheetVC* vc = [[MiaoLogSheetVC alloc] init];
+  vc.logPath = [self.docsDir stringByAppendingPathComponent:@"miaoufc3.log"];
+  vc.isVI = [self isVI];
+  vc.modalPresentationStyle = UIModalPresentationPageSheet;
+  [self presentViewController:vc animated:YES completion:nil];
+}
+
+- (void)showInfoTitle:(NSString*)title message:(NSString*)msg {
+  UIAlertController* alert = [UIAlertController alertControllerWithTitle:title
+                                                                 message:msg
+                                                          preferredStyle:UIAlertControllerStyleAlert];
+  [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+  [self presentViewController:alert animated:YES completion:nil];
 }
 
 @end
 
+// ============================================================================
+// C Entry Point for Launcher Modal Runloop
+// ============================================================================
 extern "C" void MiaoLauncherShowAndWait(const char* docs_dir_utf8, const char* last_error_utf8) {
   @autoreleasepool {
-    NSString* docsDir = docs_dir_utf8 ? [NSString stringWithUTF8String:docs_dir_utf8] : NSHomeDirectory();
+    NSString* docsDir = docs_dir_utf8 ? [NSString stringWithUTF8String:docs_dir_utf8] : NSTemporaryDirectory();
     NSString* lastErr = (last_error_utf8 && last_error_utf8[0]) ? [NSString stringWithUTF8String:last_error_utf8] : nil;
 
-    __block BOOL done = NO;
+    UIWindowScene* activeScene = nil;
+    for (UIScene* scene in [UIApplication sharedApplication].connectedScenes) {
+      if ([scene isKindOfClass:[UIWindowScene class]]) {
+        activeScene = (UIWindowScene*)scene;
+        if (scene.activationState == UISceneActivationStateForegroundActive) break;
+      }
+    }
 
     UIWindow* window = nil;
-    for (UIScene* scene in [UIApplication sharedApplication].connectedScenes) {
-      if ([scene isKindOfClass:[UIWindowScene class]] &&
-          scene.activationState == UISceneActivationStateForegroundActive) {
-        window = [[UIWindow alloc] initWithWindowScene:(UIWindowScene*)scene];
-        break;
-      }
-    }
-    if (!window) {
-      for (UIScene* scene in [UIApplication sharedApplication].connectedScenes) {
-        if ([scene isKindOfClass:[UIWindowScene class]]) {
-          window = [[UIWindow alloc] initWithWindowScene:(UIWindowScene*)scene];
-          break;
-        }
-      }
-    }
-    if (!window) {
+    if (activeScene) {
+      window = [[UIWindow alloc] initWithWindowScene:activeScene];
+    } else {
       window = [[UIWindow alloc] initWithFrame:[UIScreen mainScreen].bounds];
     }
+    window.windowLevel = UIWindowLevelNormal + 1.0;
 
+    __block BOOL done = NO;
     MiaoLauncherViewController* vc = [[MiaoLauncherViewController alloc] init];
     vc.docsDir = docsDir;
     vc.lastError = lastErr;
@@ -810,9 +1231,6 @@ extern "C" void MiaoLauncherShowAndWait(const char* docs_dir_utf8, const char* l
 
 // ============================================================================
 // Dedicated UIApplicationDelegate + UIWindowSceneDelegate (iOS 17-27 compliant)
-// Avoids duplicate Objective-C class collision on SDLUIKitDelegate when both
-// ufc3 and rexruntime.framework statically link libSDL3.a, and satisfies Apple's
-// UIScene lifecycle requirement on Xcode 26/27 + iOS 26+.
 // ============================================================================
 static int g_miao_argc = 0;
 static char** g_miao_argv = nullptr;
@@ -845,7 +1263,7 @@ static void MiaoStartMainOnce(void) {
   UIWindowScene* windowScene = (UIWindowScene*)scene;
   self.window = [[UIWindow alloc] initWithWindowScene:windowScene];
   UIViewController* splash = [[UIViewController alloc] init];
-  splash.view.backgroundColor = MiaoColor(0xFFF5F8, 1.0);
+  splash.view.backgroundColor = MiaoColor(0x280D1F, 1.0);
   self.window.rootViewController = splash;
   [self.window makeKeyAndVisible];
   MiaoStartMainOnce();
@@ -863,6 +1281,13 @@ static void MiaoStartMainOnce(void) {
   (void)application;
   (void)launchOptions;
   return YES;
+}
+
+- (UIInterfaceOrientationMask)application:(UIApplication*)application
+    supportedInterfaceOrientationsForWindow:(UIWindow*)window {
+  (void)application;
+  (void)window;
+  return UIInterfaceOrientationMaskLandscape;
 }
 
 - (UISceneConfiguration*)application:(UIApplication*)application

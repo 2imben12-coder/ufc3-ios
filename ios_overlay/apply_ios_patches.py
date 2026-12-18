@@ -420,6 +420,26 @@ int main(int argc, char* argv[]) {
         return txt.replace(old_block, new_block)
     patch_file(sdk_dir / "src/ui/vulkan/vulkan_instance.cpp", patch_vk_inst, "src/ui/vulkan/vulkan_instance.cpp (iOS libMoltenVK.dylib search)")
 
+    # 12b. src/system/gpu_plugin_loader.cpp: resolve Frameworks/rexgpu_<name>.framework/rexgpu_<name> on iOS
+    def patch_gpu_loader(txt: str) -> str:
+        if "rexgpu_xenos.framework" in txt:
+            return txt
+        needle = "  auto path = rex::filesystem::GetExecutableFolder() / PluginFileName(name);"
+        repl = (
+            "  auto path = rex::filesystem::GetExecutableFolder() / PluginFileName(name);\n"
+            "#if defined(__APPLE__)\n"
+            "  if (!std::filesystem::exists(path)) {\n"
+            "    std::string fw_name = std::string(\"rexgpu_\") + std::string(name);\n"
+            "    auto fw_path = rex::filesystem::GetExecutableFolder() / \"Frameworks\" / (fw_name + \".framework\") / fw_name;\n"
+            "    if (std::filesystem::exists(fw_path)) {\n"
+            "      path = fw_path;\n"
+            "    }\n"
+            "  }\n"
+            "#endif"
+        )
+        return txt.replace(needle, repl, 1)
+    patch_file(sdk_dir / "src/system/gpu_plugin_loader.cpp", patch_gpu_loader, "src/system/gpu_plugin_loader.cpp (iOS framework path)")
+
 
 # ==============================================================================
 # PART 2: UFC3ReX POSIX / iOS Compatibility Patches
