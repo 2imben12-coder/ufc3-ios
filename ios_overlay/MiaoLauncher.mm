@@ -796,7 +796,7 @@ static UIImage* MiaoLoadAppIcon(void) {
 
 - (void)buildSettingsRows {
   NSUserDefaults* d = [NSUserDefaults standardUserDefaults];
-  __weak typeof(self) weakSelf = self;
+  __weak MiaoLauncherViewController* weakSelf = self;
 
   // 1. Resolution (720p | 1080p) — like MK11 Docked | Handheld
   self.rowRes = [[MiaoGlassRow alloc] initWithSymbol:@"display" title:@"Resolution" hasInfo:NO];
@@ -918,7 +918,7 @@ static UIImage* MiaoLoadAppIcon(void) {
 }
 
 - (void)rebuildLanguageMenu {
-  __weak typeof(self) weakSelf = self;
+  __weak MiaoLauncherViewController* weakSelf = self;
   UIAction* viAct = [UIAction actionWithTitle:@"Tiếng Việt"
                                         image:nil
                                    identifier:nil
