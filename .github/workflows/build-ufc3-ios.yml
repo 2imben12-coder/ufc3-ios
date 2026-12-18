@@ -349,13 +349,17 @@ jobs:
             -DCMAKE_CXX_COMPILER=clang++ \
             -DCMAKE_C_FLAGS="-mcpu=$MCPU_TARGET" \
             -DCMAKE_CXX_FLAGS="-mcpu=$MCPU_TARGET" \
+            -DCMAKE_EXE_LINKER_FLAGS="-Wl,-rpath,@executable_path/Frameworks -Wl,-headerpad_max_install_names" \
             -DCMAKE_PREFIX_PATH="$IOS_SDK_PREFIX" \
             -DCMAKE_FIND_ROOT_PATH="$IOS_SDK_PREFIX" \
             -DUFC3_NATIVE_RENDERER=OFF
 
           if [ "${{ steps.obj-cache.outputs.cache-hit }}" = "true" ] && [ -d "out/build/ios-arm64/CMakeFiles/ufc3_recomp.dir" ]; then
-            echo "Touching cached ufc3_recomp .o/.pch timestamps so Ninja reuses all 281 compiled objects..."
-            find out/build/ios-arm64/CMakeFiles/ufc3_recomp.dir -type f \( -name "*.o" -o -name "*.pch" \) -exec touch {} +
+            echo "Touching cached ufc3_recomp .pch then .o timestamps so Ninja reuses all 281 compiled objects..."
+            sleep 2
+            find out/build/ios-arm64/CMakeFiles/ufc3_recomp.dir -type f -name "*.pch" -exec touch {} +
+            sleep 1
+            find out/build/ios-arm64/CMakeFiles/ufc3_recomp.dir -type f -name "*.o" -exec touch {} +
           fi
 
           ninja -C out/build/ios-arm64 -j"$JOBS"
@@ -443,7 +447,6 @@ jobs:
           REXGPU_DYLIB=$(find work/rexglue-sdk/out/install/ios-arm64/lib -maxdepth 2 -name "librexgpu-xenos.dylib" | head -n 1)
           if [ -n "$REXGPU_DYLIB" ]; then
             wrap_dylib_as_framework "$REXGPU_DYLIB" "rexgpu_xenos" "com.miao.ufc3ios.rexgpu-xenos"
-            ln -s "Frameworks/rexgpu_xenos.framework/rexgpu_xenos" "$APP_DIR/librexgpu-xenos.dylib"
           fi
 
           # 3. Obtain official Khronos iOS ARM64 MoltenVK.framework (device slice only, never simulator)
@@ -501,6 +504,12 @@ jobs:
 
           echo "=== Verifying UFC3.app, Frameworks & Dependencies ==="
           ls -lh "$APP_DIR" "$FW_DIR"
+          echo "--- LC_RPATH ufc3 ---"
+          otool -l "$APP_DIR/ufc3" | grep -A2 LC_RPATH || true
+          echo "--- vtool ufc3 ---"
+          vtool -show-build "$APP_DIR/ufc3" | head -n 10 || true
+          echo "--- vtool rexruntime ---"
+          vtool -show-build "$FW_DIR/rexruntime.framework/rexruntime" | head -n 10 || true
           echo "--- otool -L ufc3 ---"
           otool -L "$APP_DIR/ufc3"
           echo "--- otool -L rexruntime ---"
