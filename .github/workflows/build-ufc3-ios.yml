@@ -3,6 +3,14 @@ name: Build UFC Undisputed 3 (iOS ARM64 - ReXGlue)
 on:
   workflow_dispatch:
     inputs:
+      build_mode:
+        description: 'Build mode: launcher_test (35s fast diagnostic IPA) or full_game (full UFC3 IPA)'
+        required: false
+        default: 'launcher_test'
+        type: choice
+        options:
+          - launcher_test
+          - full_game
       xex_url:
         description: 'URL to default.xex (Direct / Google Drive / Gofile; optional if cached)'
         required: false
@@ -71,7 +79,79 @@ env:
   HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: '1'
 
 jobs:
+  launcher-smoke-test:
+    if: github.event.inputs.build_mode == 'launcher_test'
+    runs-on: ${{ github.event.inputs.runner_label || 'macos-15-intel' }}
+    timeout-minutes: 15
+    steps:
+      - name: Checkout workflow & iOS overlay
+        uses: actions/checkout@v4
+
+      - name: Build 35s MiaoLauncher Smoke-Test IPA (no game binary, no frameworks, no _CodeSignature)
+        run: |
+          SDK_PATH=$(xcrun --sdk iphoneos --show-sdk-path)
+          APP_DIR="dist/Payload/UFC3.app"
+          rm -rf dist
+          mkdir -p "$APP_DIR"
+
+          cat > test_main.cpp << 'EOF'
+          #include "ios_overlay/MiaoLauncher.h"
+          #include <cstdlib>
+          #include <filesystem>
+          #include <cstdio>
+
+          static int test_ios_main(int argc, char* argv[]) {
+            (void)argc; (void)argv;
+            const char* home = std::getenv("HOME");
+            std::filesystem::path docs = home ? (std::filesystem::path(home) / "Documents") : std::filesystem::path(".");
+            std::error_code ec;
+            std::filesystem::create_directories(docs / "assets", ec);
+            std::filesystem::create_directories(docs / "mods", ec);
+            std::filesystem::create_directories(docs / "userdata" / "cache", ec);
+            std::filesystem::path log_file = docs / "miaoufc3.log";
+            FILE* f = std::fopen(log_file.c_str(), "a");
+            if (f) {
+              std::fprintf(f, "[MiaoTest] test_ios_main reached! Opening MiaoLauncher...\n");
+              std::fclose(f);
+            }
+            MiaoLauncherShowAndWait(docs.c_str(), "Smoke Test OK! Launcher & Info.plist work on your iPhone!");
+            return 0;
+          }
+
+          int main(int argc, char* argv[]) {
+            return MiaoRunApp(argc, argv, test_ios_main);
+          }
+          EOF
+
+          clang++ -std=c++23 -O2 -arch arm64 -isysroot "$SDK_PATH" -miphoneos-version-min="$IOS_DEPLOYMENT_TARGET"             -fobjc-arc -c ios_overlay/MiaoLauncher.mm -o MiaoLauncher.o
+          clang++ -std=c++23 -O2 -arch arm64 -isysroot "$SDK_PATH" -miphoneos-version-min="$IOS_DEPLOYMENT_TARGET"             -c test_main.cpp -o test_main.o
+          clang++ -arch arm64 -isysroot "$SDK_PATH" -miphoneos-version-min="$IOS_DEPLOYMENT_TARGET"             MiaoLauncher.o test_main.o             -framework UIKit -framework Foundation -framework CoreGraphics -framework QuartzCore -framework UniformTypeIdentifiers             -o "$APP_DIR/ufc3"
+
+          chmod +x "$APP_DIR/ufc3"
+          cp ios_overlay/Info.plist "$APP_DIR/Info.plist"
+          for icon in ios_overlay/AppIcon*.png; do
+            [ -f "$icon" ] && cp "$icon" "$APP_DIR/"
+          done
+
+          echo "=== Verifying Smoke-Test UFC3.app ==="
+          ls -lh "$APP_DIR"
+          otool -L "$APP_DIR/ufc3"
+          vtool -show-build "$APP_DIR/ufc3" | head -n 10 || true
+
+          cd dist
+          zip -r "../UFC3_Launcher_Test_Unsigned.ipa" Payload
+          cd ..
+          ls -lh UFC3_Launcher_Test_Unsigned.ipa
+
+      - name: Upload Smoke-Test IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: UFC3_Launcher_Test_IPA
+          path: UFC3_Launcher_Test_Unsigned.ipa
+          retention-days: 7
+
   build-ios-ipa:
+    if: github.event.inputs.build_mode == 'full_game'
     runs-on: ${{ github.event.inputs.runner_label || 'macos-15-intel' }}
     timeout-minutes: 180
 
